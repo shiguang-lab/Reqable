@@ -1,0 +1,361 @@
+/* 基础重置：等价于原先 Tailwind preflight 提供的部分，
+   保证移除 Tailwind 后原生元素（button/input/img…）外观不变 */
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  border-width: 0;
+  border-style: solid;
+  border-color: currentColor;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+h1,
+h2,
+h3,
+h4,
+h5,
+h6,
+p,
+figure,
+blockquote {
+  margin: 0;
+  font-size: inherit;
+  font-weight: inherit;
+}
+
+ul,
+ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+a {
+  color: inherit;
+  text-decoration: inherit;
+}
+
+button,
+input,
+select,
+textarea {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  color: inherit;
+  letter-spacing: inherit;
+}
+
+button {
+  cursor: pointer;
+  text-align: inherit;
+}
+
+button:disabled {
+  cursor: default;
+}
+
+img,
+svg,
+video,
+canvas {
+  display: block;
+  vertical-align: middle;
+}
+
+img,
+video {
+  max-width: 100%;
+  height: auto;
+}
+
+
+@font-face {
+  font-family: 'AskableDesign';
+  src: url('/fonts/AskableDesign.ttf') format('truetype');
+  font-weight: normal;
+  font-style: normal;
+  font-display: block;
+}
+
+@font-face {
+  font-family: 'RobotoMono';
+  src: url('/fonts/RobotoMono-VariableFont_wght.ttf') format('truetype');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'RobotoMono', 'JetBrains Mono', 'SF Mono', Menlo, Monaco, Consolas, monospace;
+
+  /* Type scale: match official Reqable density (between the 12-10 bump and the overshoot down). */
+  --fs-xs: 11px;    /* badges, counters, tiny hints */
+  --fs-sm: 12px;    /* labels, hints, secondary text */
+  --fs-base: 13px;  /* default body text */
+  --fs-lg: 14px;    /* input content, primary body, checkbox labels */
+  --fs-xl: 16px;    /* small headings */
+  --fs-2xl: 18px;   /* headings */
+  --fs-3xl: 22px;   /* verification code display */
+
+  /* Icon scale: rail uses lg=18 (20 looked heavy; 15 looked tiny). */
+  --icon-sm: 14px;  /* inline icons in rows, tables, buttons */
+  --icon-md: 16px;  /* standard toolbar / action icons */
+  --icon-lg: 18px;  /* prominent sidebar / feature icons */
+
+  --accent: #eab242;
+  --accent-hover: #f2be57;
+  --accent-soft: color-mix(in srgb, var(--accent) 18%, transparent);
+  --accent-fg: #ffffff;
+  --warn-yellow: #f4d026;
+  --askable-green: #5ec269;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+
+  --row-height: 24px;
+  --rail-width: 40px;
+  --statusbar-height: 30px;
+}
+
+:root[data-theme='dark'] {
+  /* Calibrated for macOS WKWebView Display P3 -> sRGB so rendered pixels hit exact #393939 / #2f2f2f / #343434 / #484848 */
+  --bg-chrome: #363636;     /* Titlebar, Activity Rail, Status Bar -> renders #393939 */
+  --bg-canvas: #2b2b2b;     /* Main content area, Tab Bar, Filter Bar -> renders #2f2f2f */
+  --bg-rail: #363636;
+  --bg-sidebar: #2b2b2b;    /* Workbench sidebar -> renders #2f2f2f */
+  --bg-panel: #2b2b2b;      /* Table header, even rows & Inspector -> renders #2f2f2f */
+  --bg-panel-alt: #303030;  /* Table odd zebra rows -> renders #343434 */
+  --bg-table-head: #2b2b2b; /* Table header -> renders #2f2f2f */
+  --bg-elevated: #363636;   /* Popovers / Modals */
+  --bg-pill: #363636;       /* Proxying capsule -> renders #393939 */
+  --bg-input: #262626;
+  --bg-btn-neutral: #363636;/* Pause & Clear buttons */
+  --bg-hover: rgba(255, 255, 255, 0.06);
+  --bg-active: rgba(255, 255, 255, 0.11);
+  --bg-selected: color-mix(in srgb, var(--accent) 24%, transparent);
+
+  --border-subtle: #434343; /* Renders ~#474747-#484848 matching real_reqable.png */
+  --border-strong: #4a4a4a;
+  --ripple-color: rgba(255, 255, 255, 0.14);
+
+  --text-primary: #e4e4e5;
+  --text-secondary: #a0a0a3;
+  --text-muted: #727275;
+
+  --shadow-popup: 0 12px 32px rgba(0, 0, 0, 0.55);
+
+  --method-get: #4ade80;
+  --method-post: #f59e0b;
+  --method-put: #60a5fa;
+  --method-delete: #f87171;
+  --method-patch: #c084fc;
+  --method-other: #22d3ee;
+
+  --status-1xx: #9ca3af;
+  --status-2xx: #4ade80;
+  --status-3xx: #60a5fa;
+  --status-4xx: #fbbf24;
+  --status-5xx: #f87171;
+
+  --syn-key: #e06c75;
+  --syn-str: #98c379;
+  --syn-num: #d19a66;
+  --syn-bool: #56b6c2;
+  --syn-punct: #abb2bf;
+}
+
+:root[data-theme='light'] {
+  --bg-chrome: #f0f0f0;
+  --bg-canvas: #ffffff;
+  --bg-rail: #f0f0f0;
+  --bg-sidebar: #f7f7f7;
+  --bg-panel: #ffffff;
+  --bg-panel-alt: #f7f8fa;
+  --bg-table-head: #f5f5f5;
+  --bg-elevated: #ffffff;
+  --bg-pill: #f0f0f0;
+  --bg-input: #ffffff;
+  --bg-btn-neutral: #e8e8e8;
+  --bg-hover: rgba(0, 0, 0, 0.045);
+  --bg-active: rgba(0, 0, 0, 0.08);
+  --bg-selected: color-mix(in srgb, var(--accent) 22%, transparent);
+
+  --border-subtle: #e2e2e2;
+  --border-strong: #cccccc;
+  --ripple-color: rgba(0, 0, 0, 0.10);
+
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-muted: #9ca3af;
+
+  --shadow-popup: 0 12px 32px rgba(15, 23, 42, 0.14);
+
+  --method-get: #16a34a;
+  --method-post: #d97706;
+  --method-put: #2563eb;
+  --method-delete: #dc2626;
+  --method-patch: #9333ea;
+  --method-other: #0891b2;
+
+  --status-1xx: #6b7280;
+  --status-2xx: #16a34a;
+  --status-3xx: #2563eb;
+  --status-4xx: #d97706;
+  --status-5xx: #dc2626;
+
+  --syn-key: #b91c1c;
+  --syn-str: #15803d;
+  --syn-num: #b45309;
+  --syn-bool: #0369a1;
+  --syn-punct: #4b5563;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.4;
+  -webkit-font-smoothing: auto;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+input,
+textarea,
+[contenteditable="true"] {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+/* Hide native scrollbars; OverlayScrollbars owns visible chrome. */
+* {
+  scrollbar-width: none;
+}
+*::-webkit-scrollbar {
+  width: 0;
+  height: 0;
+  display: none;
+}
+
+.os-theme-askable {
+  --os-size: 5px;
+  --os-padding-perpendicular: 0px;
+  --os-padding-axis: 0px;
+  --os-track-border-radius: 4px;
+  --os-track-bg: transparent;
+  --os-track-bg-hover: transparent;
+  --os-track-bg-active: transparent;
+  --os-handle-border-radius: 4px;
+  --os-handle-bg: rgba(160, 160, 160, 0.18);
+  --os-handle-bg-hover: rgba(160, 160, 160, 0.38);
+  --os-handle-bg-active: rgba(160, 160, 160, 0.48);
+  --os-handle-min-size: 24px;
+}
+
+input:focus,
+textarea:focus,
+select:focus,
+button:focus-visible {
+  outline: none;
+}
+
+body.force-resize-cursor,
+body.force-resize-cursor * {
+  cursor: var(--active-resize-cursor) !important;
+}
+
+@keyframes askable-ripple-enter {
+  0% {
+    transform: scale(0);
+    opacity: 0.8;
+  }
+  65% {
+    transform: scale(1);
+    opacity: 0.45;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 0;
+  }
+}
+
+.askable-ripple-wave {
+  position: absolute;
+  border-radius: 9999px;
+  pointer-events: none;
+  background: var(--ripple-color);
+  transform: scale(0);
+  animation: askable-ripple-enter 520ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+
+/* react-resizable-panels 的 Separator 只接受 className，
+   伪元素（扩大命中区）和 hover / active 状态只能由原生 CSS 提供 */
+.askable-resizable-handle {
+  position: relative;
+  flex-shrink: 0;
+  background: var(--border-subtle);
+  outline: none;
+}
+
+.askable-resizable-handle:hover {
+  background: #5e5e62;
+}
+
+.askable-resizable-handle[data-separator='active'] {
+  background: #6e6e73;
+}
+
+.askable-resizable-handle::after {
+  content: '';
+  position: absolute;
+  z-index: 20;
+}
+
+.askable-resizable-handle--horizontal {
+  height: 1px;
+  width: 100%;
+}
+
+.askable-resizable-handle--horizontal::after {
+  left: 0;
+  right: 0;
+  top: -5px;
+  bottom: -5px;
+}
+
+.askable-resizable-handle--vertical {
+  width: 1px;
+  height: 100%;
+}
+
+.askable-resizable-handle--vertical::after {
+  top: 0;
+  bottom: 0;
+  left: -5px;
+  right: -5px;
+}
+
