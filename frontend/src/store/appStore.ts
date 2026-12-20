@@ -763,8 +763,10 @@ interface AppState {
   updateAvailable: boolean;
   updateDownload: string;
   updateModalOpen: boolean;
+  aboutModalOpen: boolean;
   updateStatus: import('../types/models').UpdateStatus;
   setUpdateModalOpen: (open: boolean) => void;
+  setAboutModalOpen: (open: boolean) => void;
   applyUpdateStatus: (status: import('../types/models').UpdateStatus) => void;
   quickbarToggles: Record<string, boolean>;
   toggleQuickbarFeature: (id: string, label: string) => void;
@@ -1216,8 +1218,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   updateAvailable: false,
   updateDownload: '',
   updateModalOpen: false,
+  aboutModalOpen: false,
   updateStatus: { phase: 'idle', current: '', percent: 0, message: '', canInstall: false, prompt: false },
   setUpdateModalOpen: (open) => set({ updateModalOpen: open }),
+  setAboutModalOpen: (open) => set({ aboutModalOpen: open }),
   applyUpdateStatus: (status) => set({
     updateStatus: status,
     updateAvailable: status.phase === 'available' || status.phase === 'downloading' || status.phase === 'downloaded' || status.phase === 'installing',

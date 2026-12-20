@@ -37,9 +37,7 @@ func setupApplicationMenu(app *application.App, c *service.Container) {
 
 	// 1. Askable
 	appMenu := root.AddSubmenu("Askable")
-	appMenu.Add("关于 Askable").OnClick(func(_ *application.Context) {
-		app.Menu.ShowAbout()
-	})
+	addAction(appMenu, "app.about", "关于 Askable")
 	addAction(appMenu, "app.checkUpdate", "检查更新…")
 	appMenu.AddSeparator()
 	addAction(appMenu, "app.preferences", "首选项").SetAccelerator("CmdOrCtrl+,")

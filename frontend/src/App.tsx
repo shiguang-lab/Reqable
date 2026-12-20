@@ -81,6 +81,7 @@ import { AccessTokenModal, ReportInboxModal, ReverseProxyModal } from './compone
 import { AccountModal } from './components/devtools/AccountModal';
 import { UpgradeModal } from './components/devtools/UpgradeModal';
 import { UpdateModal } from './components/devtools/UpdateModal';
+import { AboutModal } from './components/devtools/AboutModal';
 import { CompareModal } from './components/devtools/CompareModal';
 import {
   EnvironmentMenuButton,
@@ -393,6 +394,9 @@ export function App() {
             useAppStore.getState().applyUpdateStatus({ ...status, prompt: true });
             break;
           }
+          case 'app.about':
+            st.setAboutModalOpen(true);
+            break;
           case 'app.preferences':
             st.setSettingsModalOpen(true);
             break;
@@ -2764,6 +2768,7 @@ export function App() {
         <AccountModal />
         <UpgradeModal />
         <UpdateModal />
+        <AboutModal />
         <CommandPaletteModal />
         <MCPClientsModal />
         <ReverseProxyModal />

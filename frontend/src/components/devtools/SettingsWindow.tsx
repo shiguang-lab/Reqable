@@ -3,6 +3,7 @@ import ButtonBase from '@mui/material/ButtonBase';
 import { Monitor, Moon, RotateCcw, Sun, Trash2 } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import { api } from '../../services/api';
+import { appIdentityRows } from '../../lib/appIdentity';
 import { applyThemeTokens, parseEntitlementError, useAppStore } from '../../store/appStore';
 import { UpgradeModal } from './UpgradeModal';
 import type { AppPrefs } from '../../types/models';
@@ -124,7 +125,7 @@ export const SettingsWindow: React.FC = () => {
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
-  const [appInfo, setAppInfo] = useState({ version: '1.0.0', build: '1', arch: '' });
+  const [appInfo, setAppInfo] = useState({ version: '1.0.0', build: '1', arch: '', os: '' });
 
   const flashToast = (msg: string) => {
     setToastMsg(msg);
@@ -139,7 +140,7 @@ export const SettingsWindow: React.FC = () => {
     });
     void api.getAppInfo().then((info) => {
       if (!active || !info) return;
-      setAppInfo({ version: info.version, build: info.build, arch: info.arch });
+      setAppInfo({ version: info.version, build: info.build, arch: info.arch, os: info.os });
     }).catch(() => {});
     void api
       .getPrefs()
@@ -608,13 +609,13 @@ export const SettingsWindow: React.FC = () => {
 
         {/* 5. 关于 */}
         <SectionRow title="关于" subtitle="关于 Askable 的信息">
-          <Box>
-            <Box sx={{ fontSize: 'var(--fs-xl)', fontWeight: 500, color: 'var(--text-primary)' }}>
-              版本
-            </Box>
-            <Box sx={{ mt: '4px', fontSize: 'var(--fs-sm)', color: 'var(--text-secondary)' }}>
-              当前版本 {appInfo.version} ({appInfo.build}){appInfo.arch ? ` (${appInfo.arch})` : ''}
-            </Box>
+          <Box sx={{ display: 'flex', flexDirection: 'column', gap: '6px', maxWidth: 280 }}>
+            {appIdentityRows(appInfo).map((row) => (
+              <Box key={row.label} sx={{ display: 'flex', justifyContent: 'space-between', gap: '16px', fontSize: 'var(--fs-sm)' }}>
+                <Box sx={{ color: 'var(--text-secondary)' }}>{row.label}</Box>
+                <Box sx={{ color: 'var(--text-primary)', fontWeight: 600, fontVariantNumeric: 'tabular-nums' }}>{row.value}</Box>
+              </Box>
+            ))}
           </Box>
           <Box>
             <Box sx={{ fontSize: 'var(--fs-xl)', fontWeight: 500, color: 'var(--text-primary)' }}>

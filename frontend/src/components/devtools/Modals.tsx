@@ -66,6 +66,7 @@ import { api } from '../../services/api';
 import { useAppStore, type RestTabState } from '../../store/appStore';
 import { ACCENT_PRESETS } from '../atoms/Badges';
 import {
+  AskableBrandIcon,
   AskableGlyph,
   BreakpointStatusIcon,
   DeviceSearchLoading,
@@ -820,6 +821,7 @@ export const CommandPaletteModal: React.FC = () => {
   const setReportInboxOpen = useAppStore((s) => s.setReportInboxOpen);
   const setAccessTokenOpen = useAppStore((s) => s.setAccessTokenOpen);
   const setSettingsModalOpen = useAppStore((s) => s.setSettingsModalOpen);
+  const setAboutModalOpen = useAppStore((s) => s.setAboutModalOpen);
   const toggleSystemProxy = useAppStore((s) => s.toggleSystemProxy);
   const toggleSplitDirection = useAppStore((s) => s.toggleSplitDirection);
   const clearTraffic = useAppStore((s) => s.clearTraffic);
@@ -1022,6 +1024,14 @@ export const CommandPaletteModal: React.FC = () => {
         icon: <Palette size={ICON_MD} />,
         run: () => setSettingsModalOpen(true),
       },
+      {
+        id: 'about',
+        title: '关于 Askable',
+        badge: '应用',
+        desc: '查看版本号、Build 号和当前运行平台',
+        icon: <AskableBrandIcon size={ICON_MD} />,
+        run: () => setAboutModalOpen(true),
+      },
     ],
     [
       clearTraffic,
@@ -1039,6 +1049,7 @@ export const CommandPaletteModal: React.FC = () => {
       setInterceptionModalTab,
       setQuickbarModalOpen,
       setSettingsModalOpen,
+      setAboutModalOpen,
       toggleRecording,
       toggleSplitDirection,
       toggleSystemProxy,
