@@ -1,4 +1,4 @@
-//go:build !darwin
+//go:build !darwin && !windows && !linux
 
 package procinfo
 
@@ -16,7 +16,7 @@ func (r *fallbackResolver) Resolve(clientAddr string) Info {
 	if err == nil {
 		ip := net.ParseIP(host)
 		if ip != nil && !ip.IsLoopback() {
-			return Info{AppName: "Remote (" + host + ")", AppID: "remote:" + host}
+			return Info{AppName: "未知应用", AppID: "unknown"}
 		}
 	}
 	return Info{AppName: "Local Process", AppID: "local"}

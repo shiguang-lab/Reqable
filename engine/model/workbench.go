@@ -57,6 +57,11 @@ type FilterQuery struct {
 	SelectedDomains   []string          `json:"selectedDomains,omitempty"`   // host or host+pathPrefix
 	Conditions        []SearchCondition `json:"conditions,omitempty"`
 	QuickKeyword      string            `json:"quickKeyword,omitempty"`
+	HeaderKeys        []string          `json:"headerKeys,omitempty"`
+	KnownAppIcons     []string          `json:"knownAppIcons,omitempty"`
+	OmitWorkbench     bool              `json:"omitWorkbench,omitempty"`
+	SinceVersion      int64             `json:"sinceVersion,omitempty"`
+	KnownWorkbenchVer int64             `json:"knownWorkbenchVer,omitempty"`
 }
 
 // BookmarkItemNode is a domain/path leaf under a bookmark folder in the workbench tree.

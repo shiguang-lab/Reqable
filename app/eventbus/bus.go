@@ -19,7 +19,7 @@ type Bus struct {
 	once         sync.Once
 }
 
-// NewBus creates a Bus and starts its 50ms coalescing ticker.
+// NewBus creates a Bus and starts its 150ms coalescing ticker.
 func NewBus() *Bus {
 	b := &Bus{
 		stopCh: make(chan struct{}),
@@ -60,7 +60,7 @@ func (b *Bus) Close() {
 }
 
 func (b *Bus) loop() {
-	ticker := time.NewTicker(60 * time.Millisecond)
+	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {

@@ -1,4 +1,4 @@
-import { ICON_SM } from '../../designsystem/iconSizes';
+import { ICON_LG } from '../../designsystem/iconSizes';
 import * as React from 'react';
 import MuiDialog from '@mui/material/Dialog';
 import MuiDialogTitle from '@mui/material/DialogTitle';
@@ -8,6 +8,17 @@ import Box from '@mui/material/Box';
 import { X } from 'lucide-react';
 import type { SxProps, Theme } from '@mui/material/styles';
 import { Scrollbar } from './scrollbar';
+
+/** Close control sized for the 52px Askable title bar (28×28, icon centered). */
+const modalCloseButtonSx: SxProps<Theme> = {
+  width: 28,
+  height: 28,
+  minWidth: 28,
+  padding: 0,
+  borderRadius: '4px',
+  color: 'var(--text-secondary)',
+  '&:hover': { backgroundColor: 'var(--bg-hover)', color: 'var(--text-primary)' },
+};
 
 interface DialogContextValue {
   open: boolean;
@@ -66,11 +77,13 @@ const paperSx: SxProps<Theme> = {
 export interface DialogContentProps extends React.HTMLAttributes<HTMLDivElement> {
   hideClose?: boolean;
   sx?: SxProps<Theme>;
+  /** Raise stacking for nested internal modals (manager under form). */
+  zIndex?: number;
   children?: React.ReactNode;
 }
 
 export const DialogContent = React.forwardRef<HTMLDivElement, DialogContentProps>(
-  ({ className, style, children, hideClose, sx, ...rest }, ref) => {
+  ({ className, style, children, hideClose, sx, zIndex, ...rest }, ref) => {
     const { open, setOpen } = useDialogContext();
     return (
       <MuiDialog
@@ -79,6 +92,7 @@ export const DialogContent = React.forwardRef<HTMLDivElement, DialogContentProps
         maxWidth={false}
         fullWidth={false}
         transitionDuration={0}
+        sx={zIndex != null ? { zIndex } : undefined}
         slotProps={{
           paper: {
             ref,
@@ -95,16 +109,14 @@ export const DialogContent = React.forwardRef<HTMLDivElement, DialogContentProps
             aria-label="Close"
             onClick={() => setOpen(false)}
             sx={{
+              ...modalCloseButtonSx,
               position: 'absolute',
               right: 12,
-              top: 10,
-              padding: '4px',
-              borderRadius: '4px',
-              color: 'var(--text-secondary)',
-              '&:hover': { backgroundColor: 'var(--bg-hover)', color: 'var(--text-primary)' },
+              // Align to the 42px DialogHeader: (42 - 28) / 2
+              top: 7,
             }}
           >
-            <X size={ICON_SM} />
+            <X size={ICON_LG} strokeWidth={1.75} />
           </MuiIconButton>
         )}
       </MuiDialog>
@@ -204,8 +216,12 @@ export interface AskableModalProps {
   width?: number | string;
   height?: number | string;
   inset?: boolean;
+  /** Show the top-right close control in the title bar. Defaults to true when a title is set. */
+  showClose?: boolean;
   bodySx?: SxProps<Theme>;
   className?: string;
+  /** Stack above another open AskableModal (e.g. create form over manager). */
+  zIndex?: number;
   footerLeft?: React.ReactNode;
   footerRight?: React.ReactNode;
   footerExtra?: React.ReactNode;
@@ -223,19 +239,24 @@ export const AskableModal: React.FC<AskableModalProps> = ({
   width = 500,
   height,
   inset = true,
+  showClose,
   bodySx,
   className,
+  zIndex,
   footerLeft,
   footerRight,
   footerExtra,
   children,
 }) => {
   const hasFooter = Boolean(footerLeft || footerRight);
+  // Official: dialogs with bottom actions (取消/完成/…) omit the top-right X.
+  const closeVisible = showClose ?? (title !== undefined && !footerRight);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         hideClose
         className={className}
+        zIndex={zIndex}
         sx={{
           width: typeof width === 'number' ? `${width}px` : width,
           height: height === undefined ? undefined : typeof height === 'number' ? `${height}px` : height,
@@ -248,25 +269,41 @@ export const AskableModal: React.FC<AskableModalProps> = ({
         {title !== undefined && (
           <Box
             sx={{
+              position: 'relative',
               display: 'flex',
               height: 52,
               flexShrink: 0,
               alignItems: 'center',
               justifyContent: 'center',
-              padding: '0 16px',
+              padding: '0 48px',
               fontSize: 'var(--fs-2xl)',
               fontWeight: 500,
               color: 'var(--text-primary)',
             }}
           >
             {title}
+            {closeVisible && (
+              <MuiIconButton
+                aria-label="Close"
+                onClick={() => onOpenChange(false)}
+                sx={{
+                  ...modalCloseButtonSx,
+                  position: 'absolute',
+                  right: 12,
+                  top: '50%',
+                  transform: 'translateY(-50%)',
+                }}
+              >
+                <X size={ICON_LG} strokeWidth={1.75} />
+              </MuiIconButton>
+            )}
           </Box>
         )}
 
         {inset ? (
           <Box
             sx={{
-              margin: '0 16px',
+              margin: hasFooter ? '0 16px' : '0 16px 16px',
               display: 'flex',
               minHeight: 0,
               flex: 1,

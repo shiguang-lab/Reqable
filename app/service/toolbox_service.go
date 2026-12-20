@@ -6,11 +6,15 @@ import (
 	"crypto/hmac"
 	"crypto/md5"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"hash"
 	"net/url"
@@ -18,6 +22,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/askable/askable/app/entitlement"
 )
 
 // ToolboxResult is the standardized output of a toolbox operation.
@@ -28,10 +34,17 @@ type ToolboxResult struct {
 }
 
 // ToolboxService implements local encoding, hashing, encryption and generator utilities.
-type ToolboxService struct{}
+type ToolboxService struct {
+	entitlement *entitlement.Manager
+}
 
 // NewToolboxService constructs a ToolboxService.
 func NewToolboxService() *ToolboxService { return &ToolboxService{} }
+
+// SetEntitlement attaches the entitlement manager for advanced crypto tool gating.
+func (s *ToolboxService) SetEntitlement(mgr *entitlement.Manager) {
+	s.entitlement = mgr
+}
 
 // Hash computes a digest for the requested algorithm.
 func (s *ToolboxService) Hash(algorithm, input string) ToolboxResult {
@@ -46,6 +59,11 @@ func (s *ToolboxService) Hash(algorithm, input string) ToolboxResult {
 
 // Hmac computes an HMAC digest for the requested algorithm.
 func (s *ToolboxService) Hmac(algorithm, key, input string) ToolboxResult {
+	if s.entitlement != nil {
+		if err := s.entitlement.RequireFeature(entitlement.FeatureToolboxAdvanced); err != nil {
+			return ToolboxResult{Error: err.Error()}
+		}
+	}
 	fn, err := newHashFunc(algorithm)
 	if err != nil {
 		return ToolboxResult{Error: err.Error()}
@@ -69,6 +87,26 @@ func (s *ToolboxService) Transform(operation, algorithm, input string) ToolboxRe
 		} else {
 			var data []byte
 			data, err = base64.StdEncoding.DecodeString(strings.TrimSpace(input))
+			out = string(data)
+		}
+	case "base64url":
+		if op == "encode" {
+			out = base64.RawURLEncoding.EncodeToString([]byte(input))
+		} else {
+			var data []byte
+			sTrim := strings.TrimSpace(input)
+			data, err = base64.RawURLEncoding.DecodeString(sTrim)
+			if err != nil {
+				data, err = base64.URLEncoding.DecodeString(sTrim)
+			}
+			out = string(data)
+		}
+	case "hex":
+		if op == "encode" {
+			out = hex.EncodeToString([]byte(input))
+		} else {
+			var data []byte
+			data, err = hex.DecodeString(strings.TrimSpace(input))
 			out = string(data)
 		}
 	case "url":
@@ -101,6 +139,11 @@ func (s *ToolboxService) Transform(operation, algorithm, input string) ToolboxRe
 
 // AES encrypts or decrypts using the AES modes exposed in the Askable menu.
 func (s *ToolboxService) AES(operation, algorithm, key, iv, input, outputEncoding string) ToolboxResult {
+	if s.entitlement != nil {
+		if err := s.entitlement.RequireFeature(entitlement.FeatureToolboxAdvanced); err != nil {
+			return ToolboxResult{Error: err.Error()}
+		}
+	}
 	op := strings.ToLower(strings.TrimSpace(operation))
 	alg := strings.ToUpper(strings.TrimSpace(algorithm))
 	alg = strings.TrimPrefix(alg, "AES - ")
@@ -146,6 +189,144 @@ func (s *ToolboxService) AES(operation, algorithm, key, iv, input, outputEncodin
 		return ToolboxResult{Output: hex.EncodeToString(out), Meta: meta + " · 二进制结果以 HEX 显示"}
 	}
 	return ToolboxResult{Output: string(out), Meta: meta}
+}
+
+func (s *ToolboxService) requireAdvanced() error {
+	if s.entitlement == nil {
+		return nil
+	}
+	return s.entitlement.RequireFeature(entitlement.FeatureToolboxAdvanced)
+}
+
+// GenerateRSA creates an RSA key pair as PEM text.
+func (s *ToolboxService) GenerateRSA(bits int) ToolboxResult {
+	if err := s.requireAdvanced(); err != nil {
+		return ToolboxResult{Error: err.Error()}
+	}
+	if bits != 2048 && bits != 4096 {
+		return ToolboxResult{Error: "RSA 位数仅支持 2048 或 4096"}
+	}
+	key, err := rsa.GenerateKey(rand.Reader, bits)
+	if err != nil {
+		return ToolboxResult{Error: err.Error()}
+	}
+	priv, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return ToolboxResult{Error: err.Error()}
+	}
+	pub, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		return ToolboxResult{Error: err.Error()}
+	}
+	out := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pub})) +
+		string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: priv}))
+	return ToolboxResult{Output: out, Meta: fmt.Sprintf("RSA %d", bits)}
+}
+
+// RSACrypt encrypts with a public PEM or decrypts with a private PEM using RSA-OAEP SHA-256.
+func (s *ToolboxService) RSACrypt(operation, pemText, input string) ToolboxResult {
+	if err := s.requireAdvanced(); err != nil {
+		return ToolboxResult{Error: err.Error()}
+	}
+	block, _ := pem.Decode([]byte(pemText))
+	if block == nil {
+		return ToolboxResult{Error: "PEM 解析失败"}
+	}
+	op := strings.ToLower(strings.TrimSpace(operation))
+	if op == "encrypt" {
+		pubAny, err := x509.ParsePKIXPublicKey(block.Bytes)
+		if err != nil {
+			return ToolboxResult{Error: err.Error()}
+		}
+		pub, ok := pubAny.(*rsa.PublicKey)
+		if !ok {
+			return ToolboxResult{Error: "不是 RSA 公钥"}
+		}
+		out, err := rsa.EncryptOAEP(sha256.New(), rand.Reader, pub, []byte(input), nil)
+		if err != nil {
+			return ToolboxResult{Error: err.Error()}
+		}
+		return ToolboxResult{Output: base64.StdEncoding.EncodeToString(out), Meta: "RSA-OAEP"}
+	}
+	privAny, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return ToolboxResult{Error: err.Error()}
+	}
+	priv, ok := privAny.(*rsa.PrivateKey)
+	if !ok {
+		return ToolboxResult{Error: "不是 RSA 私钥"}
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(input))
+	if err != nil {
+		return ToolboxResult{Error: err.Error()}
+	}
+	out, err := rsa.DecryptOAEP(sha256.New(), rand.Reader, priv, raw, nil)
+	if err != nil {
+		return ToolboxResult{Error: err.Error()}
+	}
+	return ToolboxResult{Output: string(out), Meta: "RSA-OAEP"}
+}
+
+// JWTSign creates an HMAC JWT.
+func (s *ToolboxService) JWTSign(alg, secret, headerJSON, payloadJSON string) ToolboxResult {
+	if err := s.requireAdvanced(); err != nil {
+		return ToolboxResult{Error: err.Error()}
+	}
+	header := base64.RawURLEncoding.EncodeToString([]byte(headerJSON))
+	payload := base64.RawURLEncoding.EncodeToString([]byte(payloadJSON))
+	sig, err := jwtHMAC(alg, secret, header+"."+payload)
+	if err != nil {
+		return ToolboxResult{Error: err.Error()}
+	}
+	return ToolboxResult{Output: header + "." + payload + "." + sig, Meta: alg}
+}
+
+// JWTVerify checks an HMAC JWT signature.
+func (s *ToolboxService) JWTVerify(token, secret string) ToolboxResult {
+	if err := s.requireAdvanced(); err != nil {
+		return ToolboxResult{Error: err.Error()}
+	}
+	token = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(token), "Bearer "))
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return ToolboxResult{Error: "JWT 必须包含 3 段"}
+	}
+	headerRaw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	if err != nil {
+		return ToolboxResult{Error: "JWT header 无法解码"}
+	}
+	alg := "HS256"
+	var header struct {
+		Alg string `json:"alg"`
+	}
+	if json.Unmarshal(headerRaw, &header) == nil && header.Alg != "" {
+		alg = header.Alg
+	}
+	sig, err := jwtHMAC(alg, secret, parts[0]+"."+parts[1])
+	if err != nil {
+		return ToolboxResult{Error: err.Error()}
+	}
+	if hmac.Equal([]byte(sig), []byte(parts[2])) {
+		return ToolboxResult{Output: "valid", Meta: alg}
+	}
+	return ToolboxResult{Output: "invalid", Meta: alg}
+}
+
+func jwtHMAC(alg, secret, signingInput string) (string, error) {
+	var fn func() hash.Hash
+	switch strings.ToUpper(strings.TrimSpace(alg)) {
+	case "HS256":
+		fn = sha256.New
+	case "HS384":
+		fn = sha512.New384
+	case "HS512":
+		fn = sha512.New
+	default:
+		return "", fmt.Errorf("unsupported jwt alg: %s", alg)
+	}
+	mac := hmac.New(fn, []byte(secret))
+	_, _ = mac.Write([]byte(signingInput))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), nil
 }
 
 // UUID generates a random RFC 4122 version 4 UUID.
@@ -206,19 +387,19 @@ func newHashFunc(algorithm string) (func() hash.Hash, error) {
 	switch strings.ToUpper(strings.TrimSpace(algorithm)) {
 	case "MD5":
 		return md5.New, nil
-	case "SHA-1":
+	case "SHA-1", "SHA1":
 		return sha1.New, nil
-	case "SHA-224":
+	case "SHA-224", "SHA224":
 		return func() hash.Hash { return sha256.New224() }, nil
-	case "SHA-256":
+	case "SHA-256", "SHA256":
 		return sha256.New, nil
-	case "SHA-384":
+	case "SHA-384", "SHA384":
 		return sha512.New384, nil
-	case "SHA-512":
+	case "SHA-512", "SHA512":
 		return sha512.New, nil
-	case "SHA-512/224":
+	case "SHA-512/224", "SHA512/224":
 		return func() hash.Hash { return sha512.New512_224() }, nil
-	case "SHA-512/256":
+	case "SHA-512/256", "SHA512/256":
 		return func() hash.Hash { return sha512.New512_256() }, nil
 	default:
 		return nil, fmt.Errorf("unsupported algorithm: %s", algorithm)

@@ -14,7 +14,7 @@ export interface SwitchProps {
   'aria-label'?: string;
 }
 
-/** 28×16 track with a 12px thumb, matching the Askable toggle. */
+/** 34×18 track with a centered 14px thumb, matching the official Reqable toggle. */
 export const Switch = React.forwardRef<HTMLButtonElement, SwitchProps>(
   ({ checked = false, onCheckedChange, className, sx, ...rest }, ref) => (
     <MuiSwitch
@@ -25,40 +25,42 @@ export const Switch = React.forwardRef<HTMLButtonElement, SwitchProps>(
       disableRipple
       sx={[
         {
-          width: 28,
-          height: 16,
+          width: 34,
+          height: 18,
           padding: 0,
           overflow: 'visible',
           '& .MuiSwitch-switchBase': {
             padding: 0,
             margin: 0,
-            top: 0,
-            left: 0,
+            top: 2,
+            left: 2,
             transform: 'translateX(0px)',
-            color: '#ffffff',
+            color: '#d4d4d8',
+            transition: 'transform 150ms cubic-bezier(0.4, 0, 0.2, 1)',
             '&:hover': { backgroundColor: 'transparent' },
             '&.Mui-checked': {
-              transform: 'translateX(12px)',
+              transform: 'translateX(16px)',
               color: '#ffffff',
               '&:hover': { backgroundColor: 'transparent' },
             },
             '&.Mui-disabled': { opacity: 0.5 },
           },
           '& .MuiSwitch-thumb': {
-            width: 12,
-            height: 12,
+            width: 14,
+            height: 14,
             boxShadow: 'none',
-            backgroundColor: '#ffffff',
+            backgroundColor: 'currentColor',
           },
           '& .MuiSwitch-track': {
-            borderRadius: 8,
+            borderRadius: 9,
             opacity: '1 !important',
-            backgroundColor: 'var(--border-strong)',
-            border: 'none',
+            backgroundColor: '#323234',
+            border: '1px solid #5e5e62',
+            boxSizing: 'border-box',
           },
           '& .MuiSwitch-switchBase.Mui-checked + .MuiSwitch-track': {
             backgroundColor: 'var(--accent)',
-            border: 'none',
+            borderColor: 'var(--accent)',
           },
         },
         ...(Array.isArray(sx) ? sx : [sx]),

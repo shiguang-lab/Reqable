@@ -15,29 +15,37 @@ const sizeSx: Record<ButtonSize, SxProps<Theme>> = {
   'icon-sm': { height: 24, width: 24, p: 0, fontSize: 'var(--fs-base)' },
 };
 
+const variantColor: Record<ButtonVariant, string> = {
+  default: '#ffffff',
+  secondary: 'var(--text-primary)',
+  ghost: 'var(--text-secondary)',
+  destructive: '#ffffff',
+  pill: 'var(--text-secondary)',
+};
+
 const variantSx: Record<ButtonVariant, { base: SxProps<Theme>; hover: SxProps<Theme> }> = {
   default: {
-    base: { backgroundColor: 'var(--accent)', color: '#ffffff', fontWeight: 600 },
+    base: { backgroundColor: 'var(--accent)', color: variantColor.default, fontWeight: 600 },
     hover: { backgroundColor: 'var(--accent)', filter: 'brightness(1.1)' },
   },
   secondary: {
     base: {
       border: '1px solid var(--border-strong)',
       backgroundColor: 'var(--bg-panel)',
-      color: 'var(--text-primary)',
+      color: variantColor.secondary,
     },
     hover: { backgroundColor: 'var(--bg-hover)', borderColor: 'var(--border-strong)' },
   },
   ghost: {
-    base: { backgroundColor: 'transparent', color: 'var(--text-secondary)' },
+    base: { backgroundColor: 'transparent', color: variantColor.ghost },
     hover: { backgroundColor: 'var(--bg-hover)', color: 'var(--text-primary)' },
   },
   destructive: {
-    base: { backgroundColor: '#dc2626', color: '#ffffff' },
+    base: { backgroundColor: '#dc2626', color: variantColor.destructive },
     hover: { backgroundColor: '#b91c1c' },
   },
   pill: {
-    base: { backgroundColor: 'transparent', color: 'var(--text-secondary)' },
+    base: { backgroundColor: 'transparent', color: variantColor.pill },
     hover: { backgroundColor: 'var(--bg-hover)', color: 'var(--text-primary)' },
   },
 };
@@ -46,15 +54,21 @@ export interface ButtonProps
   extends Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, 'color'> {
   variant?: ButtonVariant;
   size?: ButtonSize;
+  loading?: boolean;
   sx?: SxProps<Theme>;
 }
 
 export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
-  ({ className, variant = 'default', size = 'default', type = 'button', sx, ...props }, ref) => (
+  (
+    { className, variant = 'default', size = 'default', type = 'button', loading = false, disabled, sx, ...props },
+    ref
+  ) => (
     <MuiButton
       ref={ref}
       type={type}
       disableElevation
+      disabled={disabled || loading}
+      aria-busy={loading || undefined}
       className={className}
       sx={[
         {
@@ -69,10 +83,14 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
           lineHeight: 1,
           letterSpacing: 0,
           textTransform: 'none',
-          transition: 'background-color 150ms, color 150ms, filter 150ms, border-color 150ms',
+          transition: 'background-color 150ms, color 150ms, filter 150ms, border-color 150ms, opacity 150ms',
           cursor: 'pointer',
           userSelect: 'none',
-          '&.Mui-disabled': { opacity: 0.5, pointerEvents: 'none' },
+          '&.Mui-disabled': {
+            color: variantColor[variant],
+            opacity: loading ? 0.85 : 0.5,
+            pointerEvents: 'none',
+          },
         },
         sizeSx[size],
         variantSx[variant].base,

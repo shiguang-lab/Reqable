@@ -1,7 +1,7 @@
 import Box from '@mui/material/Box';
 import { TextInput } from '../ui/input';
 import ButtonBase from '@mui/material/ButtonBase';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Bookmark,
   Check,
@@ -32,8 +32,6 @@ const SIDEBAR_ICON_CHILD = ICON_SM; // 14
 
 export const WorkbenchSidebar: React.FC = () => {
   const workbench = useAppStore((s) => s.workbench);
-  const items = useAppStore((s) => s.items);
-  const selectedId = useAppStore((s) => s.selectedId);
   const appIcons = useAppStore((s) => s.appIcons);
   const filterQuery = useAppStore((s) => s.filterQuery);
   const setFilterQuery = useAppStore((s) => s.setFilterQuery);
@@ -78,32 +76,13 @@ export const WorkbenchSidebar: React.FC = () => {
   const deviceApps = workbench.deviceApps ?? {};
   const appHosts = workbench.appHosts ?? {};
 
-  const selectedRow = useMemo(
-    () => (selectedId ? items.find((r) => r.id === selectedId) ?? null : null),
-    [items, selectedId]
-  );
-  const selectedStructKey = useMemo(() => {
-    if (!selectedRow || !selectedRow.host) return '';
-    const p = selectedRow.path && selectedRow.path !== '/' ? selectedRow.path.replace(/\/+$/, '') : '';
-    return p ? `${selectedRow.host}${p}` : selectedRow.host;
-  }, [selectedRow]);
-
-  useEffect(() => {
-    if (!selectedRow || !selectedRow.host) return;
-    const rawPath = (selectedRow.path || '').replace(/^\/+|\/+$/g, '');
-    const parts = rawPath ? rawPath.split('/').filter(Boolean) : [];
-    if (parts.length === 0) return;
-    setExpandedNodes((prev) => {
-      const next = { ...prev, [selectedRow.host]: true };
-      let acc = selectedRow.host;
-      // Expand intermediate folder segments up to the parent of the leaf
-      for (let i = 0; i < parts.length - 1 && i < 9; i++) {
-        acc += `/${parts[i]}`;
-        next[acc] = true;
-      }
-      return next;
-    });
-  }, [selectedId, selectedRow]);
+  const selectedStructKey = useAppStore((s) => {
+    if (!s.selectedId) return '';
+    const row = s.items.find((r) => r.id === s.selectedId);
+    if (!row || !row.host) return '';
+    const p = row.path && row.path !== '/' ? row.path.replace(/\/+$/, '') : '';
+    return p ? `${row.host}${p}` : row.host;
+  });
 
   const appsAllowedByDevices = useMemo(() => {
     if (selectedDevices.length === 0) return null;
@@ -317,37 +296,11 @@ export const WorkbenchSidebar: React.FC = () => {
     showToast(`已复制${label}`);
   };
 
-  const hasActiveWorkbenchFilters =
-    selectedBookmarks.length > 0 ||
-    selectedDevices.length > 0 ||
-    selectedApps.length > 0 ||
-    selectedDomains.length > 0;
-
   return (
     <Box sx={{ display: 'flex', height: '100%', width: '100%', flexDirection: 'column', overflow: 'hidden', backgroundColor: 'var(--bg-sidebar)' }}>
       {/* Header matching real Askable: 31px height + hairline bottom border */}
       <Box sx={{ display: 'flex', height: '31px', flexShrink: 0, alignItems: 'center', justifyContent: 'space-between', borderBottomWidth: '0.5px', borderBottomStyle: 'solid', borderColor: 'var(--border-subtle)', px: '0.875rem' }}>
         <Box component="span" sx={{ fontSize: 'var(--fs-base)', fontWeight: 400, color: 'var(--text-secondary)' }}>工作台</Box>
-        {hasActiveWorkbenchFilters && (
-          <ButtonBase
-            type="button"
-            onClick={() =>
-              void setFilterQuery((prev) => ({
-                ...prev,
-                onlyBookmarked: false,
-                // Keep onlyFavorited while the favorites tab is open
-                onlyFavorited: favoritesTabOpen ? true : false,
-                selectedBookmarks: [],
-                selectedDevices: [],
-                selectedApps: [],
-                selectedDomains: [],
-              }))
-            }
-            sx={{ cursor: 'pointer', fontSize: 'var(--fs-sm)', color: 'var(--accent)' }}
-          >
-            清除筛选
-          </ButtonBase>
-        )}
       </Box>
 
       {/* Scrollable Sections */}
@@ -496,7 +449,7 @@ export const WorkbenchSidebar: React.FC = () => {
                       >
                         新建书签
                       </ContextMenuItem>
-                      <ContextMenuItem disabled={isDefault}>重命名</ContextMenuItem>
+                      <ContextMenuItem disabled>重命名</ContextMenuItem>
                       <ContextMenuSeparator />
                       <ContextMenuItem
                         disabled={folderItems.length === 0}
@@ -520,7 +473,7 @@ export const WorkbenchSidebar: React.FC = () => {
                       >
                         清空
                       </ContextMenuItem>
-                      <ContextMenuItem disabled={isDefault}>删除</ContextMenuItem>
+                      <ContextMenuItem disabled>删除</ContextMenuItem>
                     </ContextMenuContent>
                   </ContextMenu>
 
@@ -683,8 +636,7 @@ export const WorkbenchSidebar: React.FC = () => {
                     </ContextMenuTrigger>
                     <ContextMenuContent>
                       <ContextMenuItem onSelect={() => togglePinnedDevice(device.id)}>
-                        <Pin size={ICON_SM} />
-                        <Box component="span">{pinned ? '取消固定' : '固定'}</Box>
+                        {pinned ? '取消固定' : '固定'}
                       </ContextMenuItem>
                       <ContextMenuItem disabled>设置别名</ContextMenuItem>
                       <ContextMenuSeparator />
@@ -745,8 +697,7 @@ export const WorkbenchSidebar: React.FC = () => {
                     </ContextMenuTrigger>
                     <ContextMenuContent>
                       <ContextMenuItem onSelect={() => togglePinnedApp(app.appId)}>
-                        <Pin size={ICON_SM} />
-                        <Box component="span">{pinned ? '取消固定' : '固定'}</Box>
+                        {pinned ? '取消固定' : '固定'}
                       </ContextMenuItem>
                       <ContextMenuSeparator />
                       <ContextMenuItem onSelect={() => void copyStr(app.appName, '应用名称')}>
@@ -886,7 +837,7 @@ export const WorkbenchSidebar: React.FC = () => {
                             if (hasChildren) {
                               toggleExpandNode(dom.host);
                             } else {
-                              const match = items.find((r) => r.host === dom.host);
+                              const match = useAppStore.getState().items.find((r) => r.host === dom.host);
                               if (match) void selectRecord(match.id);
                             }
                           }}
@@ -949,7 +900,7 @@ export const WorkbenchSidebar: React.FC = () => {
                         selectedStructKey={selectedStructKey}
                         onToggleExpand={toggleExpandNode}
                         onSelectLeaf={(node) => {
-                          const match = items.find(
+                          const match = useAppStore.getState().items.find(
                             (r) =>
                               r.host === dom.host &&
                               ((r.path || '/').replace(/\/+$/, '') || '/') ===
@@ -1043,8 +994,7 @@ const DomainContextMenuContent: React.FC<{
     {onTogglePin && (
       <>
         <ContextMenuItem onSelect={onTogglePin}>
-          <Pin size={ICON_SM} />
-          <Box component="span">{pinned ? '取消固定' : '固定'}</Box>
+          {pinned ? '取消固定' : '固定'}
         </ContextMenuItem>
         <ContextMenuSeparator />
       </>

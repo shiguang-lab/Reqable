@@ -53,25 +53,67 @@ type QueryEntry struct {
 	Disabled bool   `json:"disabled,omitempty"`
 }
 
-// TimingInfo holds millisecond-resolution timing segments for a request lifecycle.
+// TimingInfo holds millisecond-resolution timing segments and microsecond lifecycle timestamps.
 type TimingInfo struct {
-	StartMs   int64   `json:"startMs"`
-	DNSMs     float64 `json:"dnsMs"`
-	ConnectMs float64 `json:"connectMs"`
-	TLSMs     float64 `json:"tlsMs"`
-	SendMs    float64 `json:"sendMs"`
-	WaitMs    float64 `json:"waitMs"`
-	ReceiveMs float64 `json:"receiveMs"`
-	TotalMs   float64 `json:"totalMs"`
+	StartMs     int64   `json:"startMs"`
+	DNSMs       float64 `json:"dnsMs"`
+	ConnectMs   float64 `json:"connectMs"`
+	TLSMs       float64 `json:"tlsMs"`
+	SendMs      float64 `json:"sendMs"`
+	WaitMs      float64 `json:"waitMs"`
+	ReceiveMs   float64 `json:"receiveMs"`
+	TotalMs     float64 `json:"totalMs"`
+	ReqStartUs  int64   `json:"reqStartUs,omitempty"`
+	ReqEndUs    int64   `json:"reqEndUs,omitempty"`
+	RespStartUs int64   `json:"respStartUs,omitempty"`
+	RespEndUs   int64   `json:"respEndUs,omitempty"`
+}
+
+// ConnectionInfo holds frontend (client->proxy) and backend (proxy->upstream) socket metadata.
+type ConnectionInfo struct {
+	ID                 int64  `json:"id,omitempty"`
+	ConnectedAtUs      int64  `json:"connectedAtUs,omitempty"`
+	FrontendClientAddr string `json:"frontendClientAddr,omitempty"`
+	FrontendServerAddr string `json:"frontendServerAddr,omitempty"`
+	BackendClientAddr  string `json:"backendClientAddr,omitempty"`
+	BackendServerAddr  string `json:"backendServerAddr,omitempty"`
+}
+
+// CertNameInfo holds X.509 Subject or Issuer distinguished name fields.
+type CertNameInfo struct {
+	CommonName         string `json:"commonName,omitempty"`
+	Country            string `json:"country,omitempty"`
+	Province           string `json:"province,omitempty"`
+	Locality           string `json:"locality,omitempty"`
+	Organization       string `json:"organization,omitempty"`
+	OrganizationalUnit string `json:"organizationalUnit,omitempty"`
+}
+
+// ServerCertInfo holds upstream leaf X.509 certificate metadata for HTTPS/WSS traffic.
+type ServerCertInfo struct {
+	Subject            CertNameInfo `json:"subject"`
+	Issuer             CertNameInfo `json:"issuer"`
+	Version            int          `json:"version,omitempty"`
+	SignatureAlgorithm string       `json:"signatureAlgorithm,omitempty"`
+	NotBeforeMs        int64        `json:"notBeforeMs,omitempty"`
+	NotAfterMs         int64        `json:"notAfterMs,omitempty"`
+	FingerprintSHA1    string       `json:"fingerprintSha1,omitempty"`
+	FingerprintSHA256  string       `json:"fingerprintSha256,omitempty"`
+	SerialNumber       string       `json:"serialNumber,omitempty"`
+	DNSNames           []string     `json:"dnsNames,omitempty"`
+	PEM                string       `json:"pem,omitempty"`
 }
 
 // TLSInfo holds negotiated TLS metadata for HTTPS traffic.
 type TLSInfo struct {
-	Version     string `json:"version,omitempty"`
-	CipherSuite string `json:"cipherSuite,omitempty"`
-	ALPN        string `json:"alpn,omitempty"`
-	ServerName  string `json:"serverName,omitempty"`
-	Intercepted bool   `json:"intercepted"`
+	Version            string          `json:"version,omitempty"`
+	CipherSuite        string          `json:"cipherSuite,omitempty"`
+	ALPN               string          `json:"alpn,omitempty"`
+	ClientALPN         []string        `json:"clientAlpn,omitempty"`
+	ClientCipherSuites []string        `json:"clientCipherSuites,omitempty"`
+	ServerName         string          `json:"serverName,omitempty"`
+	Intercepted        bool            `json:"intercepted"`
+	Certificate        *ServerCertInfo `json:"certificate,omitempty"`
 }
 
 // MatchedRuleRef records a rewrite or rule match applied to a traffic record.
@@ -91,6 +133,43 @@ type WSFrame struct {
 	PayloadText string `json:"payloadText,omitempty"`
 	PayloadHex  string `json:"payloadHex,omitempty"`
 	Size        int    `json:"size"`
+	TimestampMs int64  `json:"timestampMs"`
+}
+
+// ColdPayload holds large per-record fields offloaded from RAM to disk.
+type ColdPayload struct {
+	ReqBody      []byte
+	ReqBodyText  string
+	ReqBodyHex   string
+	RespBodyText string
+	RespBodyHex  string
+	CertPEM      string
+	WSFrames     []WSFrame
+}
+
+// DecodedPayload stores non-destructive decoded/decrypted views produced by scripts or codecs
+// for UI inspection without altering the actual wire request/response.
+type DecodedPayload struct {
+	RuleID      string            `json:"ruleId,omitempty"`
+	RuleName    string            `json:"ruleName,omitempty"`
+	Label       string            `json:"label,omitempty"`
+	Queries     []QueryEntry      `json:"queries,omitempty"`
+	Headers     []HeaderEntry     `json:"headers,omitempty"`
+	BodyText    string            `json:"bodyText,omitempty"`
+	BodyHex     string            `json:"bodyHex,omitempty"`
+	BodySize    int64             `json:"bodySize,omitempty"`
+	IsBinary    bool              `json:"isBinary,omitempty"`
+	ContentType string            `json:"contentType,omitempty"`
+	Metadata    map[string]string `json:"metadata,omitempty"`
+}
+
+// ScriptLogEntry records console output or errors emitted while executing a script on a traffic record.
+type ScriptLogEntry struct {
+	RuleID      string `json:"ruleId,omitempty"`
+	RuleName    string `json:"ruleName,omitempty"`
+	Stage       string `json:"stage"` // "request" | "response" | "on_demand"
+	Level       string `json:"level"` // "info" | "error"
+	Message     string `json:"message"`
 	TimestampMs int64  `json:"timestampMs"`
 }
 
@@ -135,6 +214,7 @@ type TrafficRecord struct {
 	ReqRaw         string           `json:"reqRaw,omitempty"`
 	RespRaw        string           `json:"respRaw,omitempty"`
 	Timing         TimingInfo       `json:"timing"`
+	Connection     *ConnectionInfo  `json:"connection,omitempty"`
 	TLS            *TLSInfo         `json:"tls,omitempty"`
 	KeepAlive      bool             `json:"keepAlive"`
 	StreamID       string           `json:"streamId,omitempty"`
@@ -148,10 +228,19 @@ type TrafficRecord struct {
 	Highlight      string           `json:"highlight,omitempty"`
 	Note           string           `json:"note,omitempty"`
 	MatchedRules   []MatchedRuleRef `json:"matchedRules,omitempty"`
+	ReqDecoded     *DecodedPayload  `json:"reqDecoded,omitempty"`
+	RespDecoded    *DecodedPayload  `json:"respDecoded,omitempty"`
+	ScriptLogs     []ScriptLogEntry `json:"scriptLogs,omitempty"`
 	WSFrames       []WSFrame        `json:"wsFrames,omitempty"`
 	Streaming      bool             `json:"streaming,omitempty"`
 	CreatedAt      time.Time        `json:"createdAt"`
 	UpdatedAt      time.Time        `json:"updatedAt"`
+
+	// Internal storage/sync metadata (never serialized to JSON).
+	BlobOffset  int64 `json:"-"`
+	BlobLength  int64 `json:"-"`
+	SyncVersion int64 `json:"-"`
+	ClearGen    int64 `json:"-"`
 }
 
 // TrafficSummary is the lightweight row payload streamed to the virtualized UI table.
@@ -189,7 +278,11 @@ type TrafficSummary struct {
 	Favorited        bool              `json:"favorited"`
 	Highlight        string            `json:"highlight,omitempty"`
 	Note             string            `json:"note,omitempty"`
-	HasRewriteHit    bool              `json:"hasRewriteHit"`
+	HasRewriteHit     bool              `json:"hasRewriteHit"`
+	HasRewriteRuleHit bool              `json:"hasRewriteRuleHit,omitempty"`
+	HasScriptHit      bool              `json:"hasScriptHit,omitempty"`
+	HasDecoded        bool              `json:"hasDecoded,omitempty"`
+	HasScriptError   bool              `json:"hasScriptError,omitempty"`
 	MatchedRuleNames []string          `json:"matchedRuleNames,omitempty"`
 	ReqHeaders       map[string]string `json:"reqHeaders,omitempty"`
 	RespHeaders      map[string]string `json:"respHeaders,omitempty"`
@@ -256,9 +349,54 @@ func (r *TrafficRecord) DeviceLabel() string {
 
 // ToSummary projects a full TrafficRecord into a lightweight TrafficSummary.
 func (r *TrafficRecord) ToSummary() TrafficSummary {
+	return r.toSummary(true, nil)
+}
+
+// ToSummaryWithHeaderKeys projects a TrafficRecord into a TrafficSummary,
+// omitting full header maps unless specific "reqHeader:<key>" / "respHeader:<key>" columns are requested.
+func (r *TrafficRecord) ToSummaryWithHeaderKeys(headerKeys []string) TrafficSummary {
+	return r.toSummary(false, headerKeys)
+}
+
+func filterHeadersByKeys(entries []HeaderEntry, wanted map[string]struct{}) map[string]string {
+	if len(entries) == 0 || len(wanted) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for _, h := range entries {
+		if h.Internal || h.Disabled {
+			continue
+		}
+		k := strings.ToLower(strings.TrimSpace(h.Key))
+		if k == "" {
+			continue
+		}
+		if _, ok := wanted[k]; !ok {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string, len(wanted))
+		}
+		if prev, ok := out[k]; ok && prev != "" {
+			out[k] = prev + ", " + h.Value
+		} else {
+			out[k] = h.Value
+		}
+	}
+	return out
+}
+
+func (r *TrafficRecord) toSummary(includeAllHeaders bool, headerKeys []string) TrafficSummary {
 	ruleNames := make([]string, 0, len(r.MatchedRules))
 	seen := make(map[string]struct{}, len(r.MatchedRules))
+	hasScriptHit := false
+	hasRewriteRuleHit := false
 	for _, mr := range r.MatchedRules {
+		if strings.HasPrefix(mr.Summary, "Script") || strings.HasPrefix(mr.RuleID, "script_") {
+			hasScriptHit = true
+		} else {
+			hasRewriteRuleHit = true
+		}
 		if _, ok := seen[mr.RuleName]; !ok {
 			seen[mr.RuleName] = struct{}{}
 			ruleNames = append(ruleNames, mr.RuleName)
@@ -274,6 +412,44 @@ func (r *TrafficRecord) ToSummary() TrafficSummary {
 		}
 	}
 	device := r.DeviceLabel()
+
+	var reqHdrs, respHdrs map[string]string
+	if includeAllHeaders {
+		reqHdrs = headersToSummaryMap(r.ReqHeaders)
+		respHdrs = headersToSummaryMap(r.RespHeaders)
+	} else if len(headerKeys) > 0 {
+		var reqWant, respWant map[string]struct{}
+		for _, col := range headerKeys {
+			if strings.HasPrefix(col, "reqHeader:") {
+				k := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(col, "reqHeader:")))
+				if k != "" {
+					if reqWant == nil {
+						reqWant = make(map[string]struct{})
+					}
+					reqWant[k] = struct{}{}
+				}
+			} else if strings.HasPrefix(col, "respHeader:") {
+				k := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(col, "respHeader:")))
+				if k != "" {
+					if respWant == nil {
+						respWant = make(map[string]struct{})
+					}
+					respWant[k] = struct{}{}
+				}
+			}
+		}
+		reqHdrs = filterHeadersByKeys(r.ReqHeaders, reqWant)
+		respHdrs = filterHeadersByKeys(r.RespHeaders, respWant)
+	}
+
+	hasScriptError := false
+	for _, entry := range r.ScriptLogs {
+		if entry.Level == "error" {
+			hasScriptError = true
+			break
+		}
+	}
+
 	return TrafficSummary{
 		ID:               r.ID,
 		Sequence:         r.Sequence,
@@ -308,10 +484,14 @@ func (r *TrafficRecord) ToSummary() TrafficSummary {
 		Favorited:        r.Favorited,
 		Highlight:        r.Highlight,
 		Note:             r.Note,
-		HasRewriteHit:    len(r.MatchedRules) > 0,
+		HasRewriteHit:     len(r.MatchedRules) > 0,
+		HasRewriteRuleHit: hasRewriteRuleHit,
+		HasScriptHit:      hasScriptHit,
+		HasDecoded:        r.ReqDecoded != nil || r.RespDecoded != nil,
+		HasScriptError:   hasScriptError,
 		MatchedRuleNames: ruleNames,
-		ReqHeaders:       headersToSummaryMap(r.ReqHeaders),
-		RespHeaders:      headersToSummaryMap(r.RespHeaders),
+		ReqHeaders:       reqHdrs,
+		RespHeaders:      respHdrs,
 		TimestampMs:      r.CreatedAt.UnixMilli(),
 	}
 }

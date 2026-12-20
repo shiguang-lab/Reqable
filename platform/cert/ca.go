@@ -110,21 +110,9 @@ func (m *Manager) ExportCAData(format string) ([]byte, string, error) {
 func (m *Manager) loadOrCreateCA() error {
 	certPath := filepath.Join(m.caDir, "askable-ca.crt")
 	keyPath := filepath.Join(m.caDir, "askable-ca.key")
-	legacyCert := filepath.Join(m.caDir, "reqable-go-ca.crt")
-	legacyKey := filepath.Join(m.caDir, "reqable-go-ca.key")
 
 	certPEM, errCert := os.ReadFile(certPath)
 	keyPEM, errKey := os.ReadFile(keyPath)
-	if errCert != nil || errKey != nil {
-		if legacyPEM, e1 := os.ReadFile(legacyCert); e1 == nil {
-			if legacyKeyPEM, e2 := os.ReadFile(legacyKey); e2 == nil {
-				_ = os.WriteFile(certPath, legacyPEM, 0o644)
-				_ = os.WriteFile(keyPath, legacyKeyPEM, 0o600)
-				certPEM, keyPEM = legacyPEM, legacyKeyPEM
-				errCert, errKey = nil, nil
-			}
-		}
-	}
 	if errCert == nil && errKey == nil {
 		block, _ := pem.Decode(certPEM)
 		keyBlock, _ := pem.Decode(keyPEM)
@@ -185,23 +173,36 @@ func (m *Manager) loadOrCreateCA() error {
 	return nil
 }
 
+func randomPositiveSerial() (*big.Int, error) {
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return nil, err
+	}
+	if serial.Sign() <= 0 {
+		serial.SetInt64(1)
+	}
+	return serial, nil
+}
+
 // GetCertificateForHost returns a cached or newly signed TLS leaf certificate for host.
 func (m *Manager) GetCertificateForHost(host string) (*tls.Certificate, error) {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
+	host = strings.TrimSpace(strings.TrimSuffix(host, "."))
 	if host == "" {
 		return nil, errors.New("empty host for TLS certificate")
 	}
+	cacheKey := strings.ToLower(host)
 
 	m.mu.RLock()
-	if cached, ok := m.cache[host]; ok {
+	if cached, ok := m.cache[cacheKey]; ok {
 		m.mu.RUnlock()
 		return cached, nil
 	}
 	m.mu.RUnlock()
 
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	serial, err := randomPositiveSerial()
 	if err != nil {
 		return nil, err
 	}
@@ -212,10 +213,12 @@ func (m *Manager) GetCertificateForHost(host string) (*tls.Certificate, error) {
 			CommonName:   host,
 			Organization: []string{"Askable"},
 		},
-		NotBefore:   now.Add(-24 * time.Hour),
-		NotAfter:    now.AddDate(1, 0, 0),
-		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		NotBefore:             now.Add(-24 * time.Hour),
+		NotAfter:              now.AddDate(1, 0, 0),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  false,
 	}
 	if ip := net.ParseIP(host); ip != nil {
 		tmpl.IPAddresses = []net.IP{ip}
@@ -232,7 +235,7 @@ func (m *Manager) GetCertificateForHost(host string) (*tls.Certificate, error) {
 		return nil, err
 	}
 	tlsCert := &tls.Certificate{
-		Certificate: [][]byte{der, m.caCert.Raw},
+		Certificate: [][]byte{der},
 		PrivateKey:  m.leafKey,
 		Leaf:        leafCert,
 	}
@@ -245,7 +248,7 @@ func (m *Manager) GetCertificateForHost(host string) (*tls.Certificate, error) {
 			break
 		}
 	}
-	m.cache[host] = tlsCert
+	m.cache[cacheKey] = tlsCert
 	m.mu.Unlock()
 	return tlsCert, nil
 }

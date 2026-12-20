@@ -228,3 +228,28 @@ func TestBuildStatusLine(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyScriptsLoadsStdinContext(t *testing.T) {
+	req, _ := http.NewRequest(http.MethodPost, "https://api.test.dev/script", strings.NewReader("hi"))
+	cfg := model.InterceptionConfig{
+		ScriptEnabled: true,
+		ScriptRules: []model.ScriptRule{
+			{
+				ID:        "s1",
+				Name:      "Inject Header",
+				Enabled:   true,
+				URL:       "https://api.test.dev/*",
+				Wildcard:  true,
+				OnRequest: true,
+				Code:      "def handle(ctx):\n    ctx['headers']['X-Script'] = 'ok'\n    return ctx",
+			},
+		},
+	}
+	outBody, names := ApplyScripts("request", req, nil, []byte("hi"), cfg)
+	if len(names) != 1 || names[0] != "Inject Header" {
+		t.Fatalf("expected script applied, got names=%v body=%q", names, string(outBody))
+	}
+	if req.Header.Get("X-Script") != "ok" {
+		t.Fatalf("expected X-Script header set by script, got %q", req.Header.Get("X-Script"))
+	}
+}

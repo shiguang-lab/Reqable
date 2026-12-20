@@ -1,0 +1,135 @@
+name: Publish Askable desktop
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: askable-desktop-publish-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  darwin:
+    name: macOS ${{ matrix.arch }}
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        arch: [arm64, amd64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Package Askable.app
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          chmod +x scripts/package-darwin.sh
+          scripts/package-darwin.sh "$REF_NAME" "${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: darwin-${{ matrix.arch }}
+          path: |
+            dist/Askable-*-darwin-${{ matrix.arch }}.zip
+            dist/checksums.txt
+
+  linux:
+    name: Linux amd64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Wails Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev
+      - name: Package Linux build
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          chmod +x scripts/package-unix.sh
+          scripts/package-unix.sh "$REF_NAME" linux amd64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-amd64
+          path: |
+            dist/Askable-*-linux-amd64.tar.gz
+            dist/checksums.txt
+
+  windows:
+    name: Windows amd64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build frontend
+        working-directory: frontend
+        shell: bash
+        run: |
+          npm install
+          npm run build
+      - name: Package Windows build
+        shell: bash
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          CGO_ENABLED: "0"
+        run: |
+          version="${REF_NAME#v}"
+          mkdir -p dist
+          go build -ldflags "-s -w -X github.com/askable/askable/app/version.Version=${version} -X github.com/askable/askable/app/version.Build=${GITHUB_RUN_NUMBER}" -o dist/Askable.exe .
+          powershell -Command "Compress-Archive -Path dist/Askable.exe -DestinationPath dist/Askable-${version}-windows-amd64.zip -Force"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-amd64
+          path: dist/Askable-*-windows-amd64.zip
+
+  release:
+    name: Create GitHub Release
+    needs: [darwin, linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Collect checksums
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          find artifacts -type f \( -name 'Askable-*.zip' -o -name 'Askable-*.tar.gz' \) -exec cp {} release/ \;
+          cd release
+          : > checksums.txt
+          find . -type f \( -name '*.zip' -o -name '*.tar.gz' \) -print0 | sort -z | while IFS= read -r -d '' file; do
+            sha256sum "$file" >> checksums.txt
+          done
+          cat checksums.txt
+          test "$(find . -name 'Askable-*-darwin-arm64.zip' | wc -l)" -eq 1
+          test "$(find . -name 'Askable-*-darwin-amd64.zip' | wc -l)" -eq 1
+          test "$(find . -name 'Askable-*-linux-amd64.tar.gz' | wc -l)" -eq 1
+          test "$(find . -name 'Askable-*-windows-amd64.zip' | wc -l)" -eq 1
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$REF_NAME" release/Askable-* release/checksums.txt \
+            --repo "${{ github.repository }}" \
+            --title "Askable ${REF_NAME}" \
+            --generate-notes

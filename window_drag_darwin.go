@@ -248,7 +248,11 @@ func setupNativeWindowDrag(app *application.App, win application.Window, appIcon
 	app.Event.On("askable:drag-regions", func(e *application.CustomEvent) {
 		var payload dragRegionsPayload
 		if e != nil && e.Data != nil {
-			if raw, err := json.Marshal(e.Data); err == nil {
+			data := e.Data
+			if arr, ok := data.([]any); ok && len(arr) > 0 {
+				data = arr[0]
+			}
+			if raw, err := json.Marshal(data); err == nil {
 				_ = json.Unmarshal(raw, &payload)
 			}
 		}

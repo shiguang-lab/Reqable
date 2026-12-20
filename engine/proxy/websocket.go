@@ -27,8 +27,8 @@ func isWebSocketUpgrade(r *http.Request) bool {
 
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request, defaultScheme string) {
 	startTime := time.Now()
-	id, seq := s.captureMgr.NextID()
-	appInfo := s.resolveProc(r.RemoteAddr)
+	id, seq, gen := s.captureMgr.NextIDWithGen()
+	appInfo := s.resolveProcWithHeaders(r.RemoteAddr, r.Header)
 
 	reqURL := cloneURL(r.URL)
 	if reqURL.Scheme == "" {
@@ -38,33 +38,74 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request, default
 		reqURL.Host = r.Host
 	}
 	wsScheme := "ws"
-	if reqURL.Scheme == "https" || reqURL.Scheme == "wss" {
+	if strings.EqualFold(reqURL.Scheme, "https") || strings.EqualFold(reqURL.Scheme, "wss") {
 		wsScheme = "wss"
 	}
 	displayURL := cloneURL(reqURL)
 	displayURL.Scheme = wsScheme
 
 	host, port := splitHostPortDefault(reqURL.Host, wsScheme)
+	cMeta := connMetaFromContext(r.Context())
+	connID := seq
+	connAtUs := startTime.UnixMicro()
+	if cMeta != nil {
+		if cMeta.id > 0 {
+			connID = cMeta.id
+		}
+		if cMeta.connectedAtUs > 0 {
+			connAtUs = cMeta.connectedAtUs
+		}
+	}
+	frontendSrvAddr := frontendServerAddrFromReq(r, cMeta)
 
 	rec := &model.TrafficRecord{
-		ID:            id,
-		Sequence:      seq,
-		Method:        r.Method,
-		Scheme:        wsScheme,
-		Host:          host,
-		Port:          port,
-		Path:          nonEmptyPath(reqURL.Path),
-		RawQuery:      reqURL.RawQuery,
-		URL:           displayURL.String(),
-		Protocol:      "WebSocket",
-		State:         model.StateConnecting,
-		ClientAddr:    r.RemoteAddr,
-		MediaCategory: model.MediaWebSocket,
-		ReqHeaders:    headersToEntries(r.Header),
-		Streaming:     true,
-		Timing:        model.TimingInfo{StartMs: startTime.UnixMilli()},
-		CreatedAt:     startTime,
-		UpdatedAt:     startTime,
+		ID:             id,
+		Sequence:       seq,
+		ClearGen:       gen,
+		Method:         r.Method,
+		Scheme:         wsScheme,
+		Host:           host,
+		Port:           port,
+		Path:           nonEmptyPath(reqURL.Path),
+		RawQuery:       reqURL.RawQuery,
+		URL:            displayURL.String(),
+		Protocol:       "WebSocket",
+		State:          model.StateConnecting,
+		ClientAddr:     r.RemoteAddr,
+		ConnectionID:   connIDFromAddr(r.RemoteAddr),
+		Proxy:          s.upstreamProxyHost(),
+		ReqContentType: r.Header.Get("Content-Type"),
+		MediaCategory:  model.MediaWebSocket,
+		ReqHeaders:     headersToEntries(r.Header),
+		Streaming:      true,
+		Connection: &model.ConnectionInfo{
+			ID:                 connID,
+			ConnectedAtUs:      connAtUs,
+			FrontendClientAddr: r.RemoteAddr,
+			FrontendServerAddr: frontendSrvAddr,
+		},
+		Timing: model.TimingInfo{
+			StartMs:    startTime.UnixMilli(),
+			ReqStartUs: startTime.UnixMicro(),
+		},
+		CreatedAt: startTime,
+		UpdatedAt: startTime,
+	}
+	if r.TLS != nil {
+		var clientALPN, clientCiphers []string
+		if ch, ok := r.Context().Value(clientHelloMetaCtxKey{}).(*clientHelloMeta); ok && ch != nil {
+			clientALPN = append([]string(nil), ch.alpn...)
+			clientCiphers = append([]string(nil), ch.cipherSuites...)
+		}
+		rec.TLS = &model.TLSInfo{
+			Version:            tlsVersionName(r.TLS.Version),
+			CipherSuite:        formatCipherSuiteName(r.TLS.CipherSuite),
+			ALPN:               r.TLS.NegotiatedProtocol,
+			ClientALPN:         clientALPN,
+			ClientCipherSuites: clientCiphers,
+			ServerName:         r.TLS.ServerName,
+			Intercepted:        true,
+		}
 	}
 	applyAppInfo(rec, appInfo)
 	s.captureMgr.Upsert(rec)
@@ -86,22 +127,57 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request, default
 	}
 	defer clientConn.Close()
 
-	// Dial upstream (TLS if wss/https, plain TCP otherwise)
+	// Dial upstream (via secondary proxy if configured, then TLS if wss/https)
 	dialAddr := net.JoinHostPort(host, port)
+	s.mu.RLock()
+	secondaryURL := s.pickSecondaryLocked(host)
+	var stdTLS *tls.Config
+	if s.transport != nil {
+		stdTLS = s.transport.TLSClientConfig
+	}
+	s.mu.RUnlock()
+	insecure := stdTLS != nil && stdTLS.InsecureSkipVerify
+
 	var upstream net.Conn
-	if wsScheme == "wss" {
-		s.mu.RLock()
-		insecure := false
-		if s.transport != nil && s.transport.TLSClientConfig != nil {
-			insecure = s.transport.TLSClientConfig.InsecureSkipVerify
-		}
-		s.mu.RUnlock()
-		upstream, err = tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", dialAddr, &tls.Config{
+	connStart := time.Now()
+	rawConn, dialErr := dialTargetViaProxy(r.Context(), dialAddr, secondaryURL, insecure)
+	if dialErr == nil {
+		rec.Timing.ConnectMs = float64(time.Since(connStart).Microseconds()) / 1000.0
+	}
+	if dialErr != nil {
+		err = dialErr
+	} else if wsScheme == "wss" {
+		tlsCfg := &tls.Config{
 			ServerName:         host,
 			InsecureSkipVerify: insecure,
-		})
+		}
+		if stdTLS != nil {
+			tlsCfg.RootCAs = stdTLS.RootCAs
+		}
+		tlsStart := time.Now()
+		tconn := tls.Client(rawConn, tlsCfg)
+		if hsErr := tconn.HandshakeContext(r.Context()); hsErr != nil {
+			_ = rawConn.Close()
+			err = hsErr
+		} else {
+			rec.Timing.TLSMs = float64(time.Since(tlsStart).Microseconds()) / 1000.0
+			upstream = tconn
+			st := tconn.ConnectionState()
+			if len(st.PeerCertificates) > 0 {
+				if rec.TLS == nil {
+					rec.TLS = &model.TLSInfo{
+						Version:     tlsVersionName(st.Version),
+						CipherSuite: formatCipherSuiteName(st.CipherSuite),
+						ALPN:        st.NegotiatedProtocol,
+						ServerName:  host,
+						Intercepted: true,
+					}
+				}
+				rec.TLS.Certificate = buildServerCertInfo(st.PeerCertificates[0])
+			}
+		}
 	} else {
-		upstream, err = net.DialTimeout("tcp", dialAddr, 10*time.Second)
+		upstream = rawConn
 	}
 	if err != nil {
 		rec.State = model.StateFailed
@@ -113,18 +189,31 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request, default
 	}
 	defer upstream.Close()
 	rec.RemoteAddr = upstream.RemoteAddr().String()
+	if rec.Connection != nil {
+		if upstream.LocalAddr() != nil {
+			rec.Connection.BackendClientAddr = upstream.LocalAddr().String()
+		}
+		rec.Connection.BackendServerAddr = rec.RemoteAddr
+	}
 
 	// Send original HTTP Upgrade request to upstream (ensure relative RequestURI)
 	outReq := r.Clone(r.Context())
 	outReq.RequestURI = ""
 	outReq.URL.Scheme = ""
 	outReq.URL.Host = ""
+	outReq.Header.Del("Proxy-Connection")
+	outReq.Header.Del("Proxy-Authenticate")
+	outReq.Header.Del("Proxy-Authorization")
+	writeStart := time.Now()
 	if err := outReq.Write(upstream); err != nil {
 		rec.State = model.StateFailed
 		rec.ErrorMessage = err.Error()
 		s.captureMgr.Upsert(rec)
 		return
 	}
+	writeEnd := time.Now()
+	rec.Timing.ReqEndUs = writeEnd.UnixMicro()
+	rec.Timing.SendMs = float64(writeEnd.Sub(writeStart).Microseconds()) / 1000.0
 
 	// Read upstream 101 Switching Protocols response
 	upReader := bufio.NewReader(upstream)
@@ -135,6 +224,9 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request, default
 		s.captureMgr.Upsert(rec)
 		return
 	}
+	respAt := time.Now()
+	rec.Timing.RespStartUs = respAt.UnixMicro()
+	rec.Timing.WaitMs = float64(respAt.Sub(writeEnd).Microseconds()) / 1000.0
 	rec.StatusCode = resp.StatusCode
 	rec.StatusText = resp.Status
 	rec.RespHeaders = headersToEntries(resp.Header)
@@ -192,8 +284,12 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request, default
 		}
 		rec.Timing.TotalMs = msSince(startTime)
 		rec.UpdatedAt = time.Now()
+		snap := *rec
+		snap.ReqHeaders = append([]model.HeaderEntry(nil), rec.ReqHeaders...)
+		snap.RespHeaders = append([]model.HeaderEntry(nil), rec.RespHeaders...)
+		snap.WSFrames = append([]model.WSFrame(nil), rec.WSFrames...)
 		frameMu.Unlock()
-		s.captureMgr.Upsert(rec)
+		s.captureMgr.Upsert(&snap)
 	}
 
 	var wg sync.WaitGroup
@@ -203,8 +299,8 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request, default
 	go func() {
 		defer wg.Done()
 		relayWSFrames(clientRW.Reader, upstream, "send", recordFrame)
-		if tc, ok := upstream.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
+		if cw, ok := upstream.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
 		}
 	}()
 
@@ -212,17 +308,19 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request, default
 	go func() {
 		defer wg.Done()
 		relayWSFrames(upReader, clientConn, "recv", recordFrame)
-		if tc, ok := clientConn.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
+		if cw, ok := clientConn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
 		}
 	}()
 
 	wg.Wait()
 
 	frameMu.Lock()
+	closedAt := time.Now()
 	rec.State = model.StateCompleted
+	rec.Timing.RespEndUs = closedAt.UnixMicro()
 	rec.Timing.TotalMs = msSince(startTime)
-	rec.UpdatedAt = time.Now()
+	rec.UpdatedAt = closedAt
 	frameMu.Unlock()
 	s.captureMgr.Upsert(rec)
 }
@@ -288,9 +386,13 @@ func relayWSFrames(src *bufio.Reader, dst io.Writer, direction string, onFrame f
 
 		// Guard against absurd single-frame allocation
 		if length > 32*1024*1024 {
-			_, _ = dst.Write(rawHeader)
-			_, _ = io.CopyN(dst, src, int64(length))
-			return
+			if _, err := dst.Write(rawHeader); err != nil {
+				return
+			}
+			if _, err := io.CopyN(dst, src, int64(length)); err != nil {
+				return
+			}
+			continue
 		}
 
 		payload := make([]byte, int(length))

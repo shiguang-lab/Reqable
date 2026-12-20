@@ -1,10 +1,12 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/askable/askable/app/service"
 	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/events"
 )
 
 func setupApplicationMenu(app *application.App, c *service.Container) {
@@ -24,6 +26,11 @@ func setupApplicationMenu(app *application.App, c *service.Container) {
 
 	addAction := func(m *application.Menu, id, label string) *application.MenuItem {
 		item := m.Add(label).OnClick(emitAction(id, label))
+		menuItems[id] = item
+		return item
+	}
+	addCheckAction := func(m *application.Menu, id, label string) *application.MenuItem {
+		item := m.AddCheckbox(label, false).OnClick(emitAction(id, label))
 		menuItems[id] = item
 		return item
 	}
@@ -67,7 +74,21 @@ func setupApplicationMenu(app *application.App, c *service.Container) {
 	addAction(fileMenu, "file.closeTab", "关闭Tab").SetAccelerator("CmdOrCtrl+w")
 	addAction(fileMenu, "file.closeAllTabs", "关闭全部Tab").SetAccelerator("CmdOrCtrl+Shift+w")
 
-	// 3. 工具
+	// 3. 编辑（macOS WKWebView 需要原生 Edit 菜单角色才能响应 ⌘C/⌘V/⌘X/⌘A/⌘Z）
+	editMenu := root.AddSubmenu("编辑")
+	if editItem := root.FindByLabel("编辑"); editItem != nil {
+		editItem.SetRole(application.EditMenu)
+	}
+	editMenu.Add("撤销").SetAccelerator("CmdOrCtrl+z").SetRole(application.Undo)
+	editMenu.Add("重做").SetAccelerator("CmdOrCtrl+Shift+z").SetRole(application.Redo)
+	editMenu.AddSeparator()
+	editMenu.Add("剪切").SetAccelerator("CmdOrCtrl+x").SetRole(application.Cut)
+	editMenu.Add("复制").SetAccelerator("CmdOrCtrl+c").SetRole(application.Copy)
+	editMenu.Add("粘贴").SetAccelerator("CmdOrCtrl+v").SetRole(application.Paste)
+	editMenu.Add("删除").SetRole(application.Delete)
+	editMenu.Add("全选").SetAccelerator("CmdOrCtrl+a").SetRole(application.SelectAll)
+
+	// 4. 工具
 	toolsMenu := root.AddSubmenu("工具")
 	addAction(toolsMenu, "tools.commandPalette", "命令面板").SetAccelerator("CmdOrCtrl+Shift+p")
 	toolsMenu.AddSeparator()
@@ -124,8 +145,8 @@ func setupApplicationMenu(app *application.App, c *service.Container) {
 	addAction(viewMenu, "view.collections", "集合").SetAccelerator("F2")
 	addAction(viewMenu, "view.environments", "环境变量").SetAccelerator("F3")
 	addAction(viewMenu, "view.history", "历史").SetAccelerator("F4")
-	addAction(viewMenu, "view.devices", "设备")
-	addAction(viewMenu, "view.toolbox", "工具箱").SetAccelerator("F5")
+	addAction(viewMenu, "view.devices", "设备").SetAccelerator("F5")
+	addAction(viewMenu, "view.toolbox", "工具箱").SetAccelerator("F6")
 	viewMenu.AddSeparator()
 	addAction(viewMenu, "view.toggleSidebar", "展开侧边栏").SetAccelerator("CmdOrCtrl+Shift+[")
 	addAction(viewMenu, "view.toggleSplit", "垂直布局").SetAccelerator("CmdOrCtrl+Shift+]")
@@ -139,26 +160,101 @@ func setupApplicationMenu(app *application.App, c *service.Container) {
 
 	// 5. 调试
 	debugMenu := root.AddSubmenu("调试")
-	addAction(debugMenu, "debug.toggleRun", "运行").SetAccelerator("CmdOrCtrl+g")
+	addCheckAction(debugMenu, "debug.toggleRun", "运行").SetAccelerator("CmdOrCtrl+g")
 	debugMenu.AddSeparator()
 	addAction(debugMenu, "debug.sslProxy", "SSL代理").SetAccelerator("CmdOrCtrl+OptionOrAlt+p")
 	debugMenu.AddSeparator()
 
+	type ruleMenuEntry struct {
+		name     string
+		enabled  bool
+		onToggle func()
+	}
+	type ruleMenuSpec struct {
+		title       string
+		prefix      string
+		createLabel string
+		enableAccel string
+		addAccel    string
+		manageAccel string
+		parentItem  *application.MenuItem
+		submenu     *application.Menu
+	}
+	ruleSpecs := make(map[string]*ruleMenuSpec)
+
+	rebuildRuleSubmenu := func(spec *ruleMenuSpec, globalEnabled bool, entries []ruleMenuEntry) {
+		if spec == nil || spec.submenu == nil {
+			return
+		}
+		if spec.parentItem != nil {
+			spec.parentItem.SetChecked(globalEnabled)
+		}
+		spec.submenu.Clear()
+
+		enableLabel := "启用"
+		if globalEnabled {
+			enableLabel = "禁用"
+		}
+		enableItem := spec.submenu.Add(enableLabel).OnClick(emitAction(spec.prefix+".enable", enableLabel))
+		if spec.enableAccel != "" {
+			enableItem.SetAccelerator(spec.enableAccel)
+		}
+		menuItems[spec.prefix+".enable"] = enableItem
+
+		if len(entries) > 0 {
+			spec.submenu.AddSeparator()
+			limit := len(entries)
+			if limit > 50 {
+				limit = 50
+			}
+			for i := 0; i < limit; i++ {
+				entry := entries[i]
+				name := strings.TrimSpace(entry.name)
+				if name == "" {
+					name = "未命名"
+				}
+				label := fmt.Sprintf("规则 %d: %s", i+1, name)
+				item := spec.submenu.AddCheckbox(label, entry.enabled)
+				item.SetEnabled(globalEnabled)
+				if entry.onToggle != nil {
+					toggle := entry.onToggle
+					item.OnClick(func(_ *application.Context) {
+						toggle()
+					})
+				}
+			}
+		}
+
+		spec.submenu.AddSeparator()
+		addItem := spec.submenu.Add(spec.createLabel).OnClick(emitAction(spec.prefix+".add", spec.createLabel))
+		if spec.addAccel != "" {
+			addItem.SetAccelerator(spec.addAccel)
+		}
+		menuItems[spec.prefix+".add"] = addItem
+
+		manageItem := spec.submenu.Add("管理规则").OnClick(emitAction(spec.prefix+".manage", "管理规则"))
+		if spec.manageAccel != "" {
+			manageItem.SetAccelerator(spec.manageAccel)
+		}
+		menuItems[spec.prefix+".manage"] = manageItem
+
+		spec.submenu.Update()
+	}
+
 	addRuleSubmenu := func(title, prefix, createLabel, enableAccel, addAccel, manageAccel string) {
 		sub := debugMenu.AddSubmenu(title)
-		enableItem := addAction(sub, prefix+".enable", "启用")
-		if enableAccel != "" {
-			enableItem.SetAccelerator(enableAccel)
+		spec := &ruleMenuSpec{
+			title:       title,
+			prefix:      prefix,
+			createLabel: createLabel,
+			enableAccel: enableAccel,
+			addAccel:    addAccel,
+			manageAccel: manageAccel,
+			parentItem:  debugMenu.FindByLabel(title),
+			submenu:     sub,
 		}
-		sub.AddSeparator()
-		addItem := addAction(sub, prefix+".add", createLabel)
-		if addAccel != "" {
-			addItem.SetAccelerator(addAccel)
-		}
-		manageItem := addAction(sub, prefix+".manage", "管理规则")
-		if manageAccel != "" {
-			manageItem.SetAccelerator(manageAccel)
-		}
+		ruleSpecs[prefix] = spec
+		rebuildRuleSubmenu(spec, false, nil)
 	}
 	addRuleSubmenu("镜像", "debug.mirror", "添加规则", "CmdOrCtrl+Shift+m", "OptionOrAlt+Shift+m", "OptionOrAlt+m")
 	addRuleSubmenu("网关", "debug.gateway", "添加规则", "CmdOrCtrl+Shift+g", "OptionOrAlt+Shift+g", "OptionOrAlt+g")
@@ -178,14 +274,14 @@ func setupApplicationMenu(app *application.App, c *service.Container) {
 	addAction(deviceSub, "debug.device.collab", "协同控制")
 	addAction(deviceSub, "debug.device.discovery", "设备发现")
 	debugMenu.AddSeparator()
-	addAction(debugMenu, "debug.dnsCache", "DNS缓存")
-	addAction(debugMenu, "debug.turboMode", "极速模式").SetAccelerator("F9")
-	addAction(debugMenu, "debug.incognito", "无痕模式").SetAccelerator("F10")
+	addCheckAction(debugMenu, "debug.dnsCache", "DNS缓存")
+	addCheckAction(debugMenu, "debug.turboMode", "极速模式").SetAccelerator("F9")
+	addCheckAction(debugMenu, "debug.incognito", "无痕模式").SetAccelerator("F10")
 
 	// 6. 代理
 	proxyMenu := root.AddSubmenu("代理")
-	addAction(proxyMenu, "proxy.systemProxy", "系统代理").SetAccelerator("F12")
-	addAction(proxyMenu, "proxy.autoEnable", "自动启用")
+	addCheckAction(proxyMenu, "proxy.systemProxy", "系统代理").SetAccelerator("F12")
+	addCheckAction(proxyMenu, "proxy.autoEnable", "自动启用")
 	proxyMenu.AddSeparator()
 	addAction(proxyMenu, "proxy.editPort", "修改端口号")
 	proxyMenu.AddSeparator()
@@ -237,7 +333,6 @@ func setupApplicationMenu(app *application.App, c *service.Container) {
 	addAction(helpMenu, "help.account", "账号")
 	addAction(helpMenu, "help.shortcuts", "快捷键")
 	addAction(helpMenu, "help.website", "网站")
-	addAction(helpMenu, "help.docs", "文档")
 	addAction(helpMenu, "help.github", "Github")
 	helpMenu.AddSeparator()
 	addAction(helpMenu, "help.recovery", "数据恢复")
@@ -245,8 +340,6 @@ func setupApplicationMenu(app *application.App, c *service.Container) {
 	addAction(helpMenu, "help.terms", "服务条款")
 	helpMenu.AddSeparator()
 	addAction(helpMenu, "help.changelog", "更新日志")
-
-	app.Menu.Set(root)
 
 	syncMenu := func() {
 		if c == nil {
@@ -262,35 +355,193 @@ func setupApplicationMenu(app *application.App, c *service.Container) {
 			running = c.ProxyService.GetStatus().Running
 		}
 		if item := menuItems["debug.toggleRun"]; item != nil {
-			label := "运行"
-			if running {
-				label = "停止"
-			}
-			item.SetLabel(label)
+			item.SetChecked(running)
 		}
 		if c.Prefs != nil {
 			setCheck("proxy.autoEnable", c.Prefs.AutoSystemProxy)
-			setCheck("proxy.secondary.enable", strings.TrimSpace(c.Prefs.SecondaryProxyURL) != "")
+			secondaryOn := strings.TrimSpace(c.Prefs.SecondaryProxyURL) != ""
+			for _, rule := range c.Prefs.SecondaryProxyRules {
+				if rule.Enabled && strings.TrimSpace(rule.URL) != "" {
+					secondaryOn = true
+					break
+				}
+			}
+			setCheck("proxy.secondary.enable", secondaryOn)
 		}
 		if c.ProxySrv != nil {
 			cfg := c.ProxySrv.Interception().GetConfig()
-			setCheck("debug.sslProxy", cfg.SSLProxyingEnabled)
-			setCheck("debug.mirror.enable", cfg.MirrorEnabled)
-			setCheck("debug.gateway.enable", cfg.GatewayEnabled)
-			if c.Rewrite != nil {
-				setCheck("debug.rewrite.enable", c.Rewrite.GetConfig().GlobalEnabled)
+
+			mirrorEntries := make([]ruleMenuEntry, 0, len(cfg.MirrorRules))
+			for _, r := range cfg.MirrorRules {
+				ruleID, nextEnabled := r.ID, !r.Enabled
+				mirrorEntries = append(mirrorEntries, ruleMenuEntry{
+					name:    r.Name,
+					enabled: r.Enabled,
+					onToggle: func() {
+						if c.ProxyService == nil {
+							return
+						}
+						cur := c.ProxySrv.Interception().GetConfig()
+						for idx := range cur.MirrorRules {
+							if cur.MirrorRules[idx].ID == ruleID {
+								cur.MirrorRules[idx].Enabled = nextEnabled
+								break
+							}
+						}
+						_, _ = c.ProxyService.SetInterceptionConfig(cur)
+					},
+				})
 			}
-			setCheck("debug.breakpoint.enable", cfg.BreakpointEnabled)
-			setCheck("debug.script.enable", cfg.ScriptEnabled)
-			setCheck("debug.throttling.enable", cfg.Throttling.Enabled)
+			rebuildRuleSubmenu(ruleSpecs["debug.mirror"], cfg.MirrorEnabled, mirrorEntries)
+			if c.ProxyService != nil && c.Prefs != nil {
+				reverseEntries := make([]ruleMenuEntry, 0, len(c.Prefs.ReverseProxies))
+				for _, rule := range c.Prefs.ReverseProxies {
+					ruleID, nextEnabled := rule.ID, !rule.Enabled
+					reverseEntries = append(reverseEntries, ruleMenuEntry{
+						name:    rule.Name,
+						enabled: rule.Enabled,
+						onToggle: func() {
+							cur := c.ProxyService.GetReverseProxies()
+							for i := range cur {
+								if cur[i].ID == ruleID {
+									cur[i].Enabled = nextEnabled
+									_, _ = c.ProxyService.SaveReverseProxy(cur[i])
+									break
+								}
+							}
+						},
+					})
+				}
+				rebuildRuleSubmenu(ruleSpecs["debug.reverseProxy"], c.Prefs.ReverseProxyEnabled, reverseEntries)
+			}
+
+			gatewayEntries := make([]ruleMenuEntry, 0, len(cfg.GatewayRules))
+			for _, r := range cfg.GatewayRules {
+				ruleID, nextEnabled := r.ID, !r.Enabled
+				gatewayEntries = append(gatewayEntries, ruleMenuEntry{
+					name:    r.Name,
+					enabled: r.Enabled,
+					onToggle: func() {
+						if c.ProxyService == nil {
+							return
+						}
+						cur := c.ProxySrv.Interception().GetConfig()
+						for idx := range cur.GatewayRules {
+							if cur.GatewayRules[idx].ID == ruleID {
+								cur.GatewayRules[idx].Enabled = nextEnabled
+								break
+							}
+						}
+						_, _ = c.ProxyService.SetInterceptionConfig(cur)
+					},
+				})
+			}
+			rebuildRuleSubmenu(ruleSpecs["debug.gateway"], cfg.GatewayEnabled, gatewayEntries)
+			rebuildRuleSubmenu(ruleSpecs["debug.accessControl"], cfg.GatewayEnabled, gatewayEntries)
+
+			if c.Rewrite != nil {
+				rwCfg := c.Rewrite.GetConfig()
+				rwEntries := make([]ruleMenuEntry, 0, len(rwCfg.Rules))
+				for _, r := range rwCfg.Rules {
+					ruleID, nextEnabled := r.ID, !r.IsEnabled
+					rwEntries = append(rwEntries, ruleMenuEntry{
+						name:    r.Name,
+						enabled: r.IsEnabled,
+						onToggle: func() {
+							if c.RewriteService != nil {
+								_, _ = c.RewriteService.ToggleRuleEnabled(ruleID, nextEnabled)
+							}
+						},
+					})
+				}
+				rebuildRuleSubmenu(ruleSpecs["debug.rewrite"], rwCfg.GlobalEnabled, rwEntries)
+			}
+
+			bpEntries := make([]ruleMenuEntry, 0, len(cfg.BreakpointRules))
+			for _, r := range cfg.BreakpointRules {
+				ruleID, nextEnabled := r.ID, !r.Enabled
+				bpEntries = append(bpEntries, ruleMenuEntry{
+					name:    r.Name,
+					enabled: r.Enabled,
+					onToggle: func() {
+						if c.ProxyService == nil {
+							return
+						}
+						cur := c.ProxySrv.Interception().GetConfig()
+						for idx := range cur.BreakpointRules {
+							if cur.BreakpointRules[idx].ID == ruleID {
+								cur.BreakpointRules[idx].Enabled = nextEnabled
+								break
+							}
+						}
+						_, _ = c.ProxyService.SetInterceptionConfig(cur)
+					},
+				})
+			}
+			rebuildRuleSubmenu(ruleSpecs["debug.breakpoint"], cfg.BreakpointEnabled, bpEntries)
+
+			scriptEntries := make([]ruleMenuEntry, 0, len(cfg.ScriptRules))
+			for _, r := range cfg.ScriptRules {
+				ruleCopy := r
+				ruleCopy.Enabled = !r.Enabled
+				scriptEntries = append(scriptEntries, ruleMenuEntry{
+					name:    r.Name,
+					enabled: r.Enabled,
+					onToggle: func() {
+						if c.ScriptService != nil {
+							_, _ = c.ScriptService.SaveRule(ruleCopy)
+						}
+					},
+				})
+			}
+			rebuildRuleSubmenu(ruleSpecs["debug.script"], cfg.ScriptEnabled, scriptEntries)
+
+			var throttlingEntries []ruleMenuEntry
+			if cfg.Throttling.LatencyMs > 0 || cfg.Throttling.DownloadKBps > 0 || cfg.Throttling.UploadKBps > 0 {
+				label := fmt.Sprintf("延迟 %dms · 下载 %dKB/s · 上传 %dKB/s", cfg.Throttling.LatencyMs, cfg.Throttling.DownloadKBps, cfg.Throttling.UploadKBps)
+				throttlingEntries = append(throttlingEntries, ruleMenuEntry{
+					name:    label,
+					enabled: cfg.Throttling.Enabled,
+					onToggle: func() {
+						if c.ProxyService == nil {
+							return
+						}
+						cur := c.ProxySrv.Interception().GetConfig()
+						cur.Throttling.Enabled = !cur.Throttling.Enabled
+						_, _ = c.ProxyService.SetInterceptionConfig(cur)
+					},
+				})
+			}
+			rebuildRuleSubmenu(ruleSpecs["debug.throttling"], cfg.Throttling.Enabled, throttlingEntries)
+			setCheck("debug.dnsCache", !cfg.DNSCacheDisabled)
 			setCheck("debug.turboMode", cfg.TurboMode)
 			setCheck("debug.incognito", cfg.IncognitoMode)
+		}
+		if c.ReportService != nil {
+			status := c.ReportService.Status()
+			var reportEntries []ruleMenuEntry
+			if status.Running && status.Addr != "" {
+				reportEntries = append(reportEntries, ruleMenuEntry{
+					name:    status.Addr,
+					enabled: true,
+					onToggle: func() {
+						_ = c.ReportService.Stop()
+					},
+				})
+			}
+			rebuildRuleSubmenu(ruleSpecs["debug.reportServer"], status.Running, reportEntries)
 		}
 		if c.ProxyService != nil {
 			setCheck("proxy.systemProxy", c.ProxyService.GetStatus().OverrideSystemProxy)
 		}
+		root.Update()
 	}
 	syncMenu()
+	app.Menu.Set(root)
+	syncMenu()
+	app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(_ *application.ApplicationEvent) {
+		syncMenu()
+	})
 
 	eventID := func(e *application.CustomEvent) string {
 		if e == nil {

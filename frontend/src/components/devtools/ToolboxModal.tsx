@@ -86,9 +86,23 @@ export const ToolboxModal: React.FC = () => {
         setOutput(res.error ? `错误：${res.error}` : res.output);
         setMeta([res.meta, res.error].filter(Boolean).join(' · '));
       } else if (tool.kind === 'viewer') {
-        const res = formatViewer(tool.algorithm || '', input);
-        setOutput(res);
-        setMeta(`${tool.algorithm} 视图`);
+        if (tool.algorithm === '图片') {
+          const src = resolveImagePreviewSrc(input);
+          if (src) {
+            setQrDataUrl(src);
+            setOutput(src);
+            setMeta('图片预览已加载');
+          } else {
+            setQrDataUrl('');
+            setOutput('请输入有效的图片 URL（http/https）、Data URL（data:image/...）或 Base64 图片数据');
+            setMeta('图片预览');
+          }
+        } else {
+          setQrDataUrl('');
+          const res = formatViewer(tool.algorithm || '', input);
+          setOutput(res);
+          setMeta(`${tool.algorithm} 视图`);
+        }
       } else if (tool.algorithm === 'timestamp') {
         const res = await api.toolboxTimestamp(input || String(Date.now()));
         setOutput(res.error ? `错误：${res.error}` : res.output);
@@ -106,9 +120,25 @@ export const ToolboxModal: React.FC = () => {
         setOutput(input);
         setMeta('二维码已生成');
       } else if (tool.algorithm === 'ip') {
-        const ips = await api.listLocalIPs().catch(() => []);
-        setOutput([...ips, `目标地址：${input}`, `在线查询：https://ipinfo.io/${input || 'json'}`].join('\n'));
-        setMeta('本机网卡地址');
+        const res = await api.lookupIP(input);
+        if (res.found) {
+          const lines = [
+            `IP：${res.ip}`,
+            res.domain ? `域名：${res.domain}` : '',
+            res.country ? `国家/地区：${res.country}${res.countryCode ? ` (${res.countryCode})` : ''}` : '',
+            res.region ? `省份/地区：${res.region}` : '',
+            res.city ? `城市：${res.city}` : '',
+            res.isp ? `运营商：${res.isp}` : '',
+            res.org ? `组织：${res.org}` : '',
+            res.as ? `AS：${res.as}` : '',
+            res.timezone ? `时区：${res.timezone}` : '',
+          ].filter(Boolean);
+          setOutput(lines.join('\n'));
+          setMeta(res.ip);
+        } else {
+          setOutput(res.reason || '无查询结果');
+          setMeta(res.ip || '');
+        }
       }
     } catch (err: any) {
       setOutput(`错误：${err?.message ?? err}`);
@@ -140,7 +170,14 @@ export const ToolboxModal: React.FC = () => {
                 <ButtonBase
                   key={item.id}
                   type="button"
-                  onClick={() => openToolbox(item.id)}
+                  onClick={() => {
+                    if (item.id === 'tools.ipLookup') {
+                      close();
+                      useAppStore.getState().setViewModal({ kind: 'ip-lookup', query: '' });
+                      return;
+                    }
+                    openToolbox(item.id);
+                  }}
                   sx={[
                     {
                       display: 'flex',
@@ -237,7 +274,19 @@ export const ToolboxModal: React.FC = () => {
 
           {qrDataUrl && (
             <Box sx={{ display: 'flex', justifyContent: 'center', py: '0.5rem' }}>
-              <Box component="img" src={qrDataUrl} alt="QR Code" sx={{ height: '180px', width: '180px', borderRadius: '0.25rem', backgroundColor: '#ffffff', p: '0.25rem' }} />
+              <Box
+                component="img"
+                src={qrDataUrl}
+                alt={tool.algorithm === '图片' ? 'Image Preview' : 'QR Code'}
+                sx={{
+                  maxHeight: '220px',
+                  maxWidth: '100%',
+                  borderRadius: '0.25rem',
+                  backgroundColor: tool.algorithm === '图片' ? 'var(--bg-panel-alt)' : '#ffffff',
+                  p: '0.25rem',
+                  objectFit: 'contain',
+                }}
+              />
             </Box>
           )}
 
@@ -284,6 +333,23 @@ const ColorViewer: React.FC<{ value: string; onChange: (v: string) => void }> = 
     </Box>
   );
 };
+
+function resolveImagePreviewSrc(raw: string): string | null {
+  const s = raw.trim();
+  if (!s) return null;
+  if (/^data:image\/[a-zA-Z0-9+.-]+;base64,/i.test(s)) return s;
+  if (/^https?:\/\//i.test(s)) return s;
+  const compact = s.replace(/\s+/g, '');
+  if (/^[A-Za-z0-9+/=]{16,}$/.test(compact)) {
+    if (compact.startsWith('iVBORw0KGgo')) return `data:image/png;base64,${compact}`;
+    if (compact.startsWith('/9j/')) return `data:image/jpeg;base64,${compact}`;
+    if (compact.startsWith('R0lGOD')) return `data:image/gif;base64,${compact}`;
+    if (compact.startsWith('UklGR')) return `data:image/webp;base64,${compact}`;
+    if (compact.startsWith('PHN2Zy')) return `data:image/svg+xml;base64,${compact}`;
+    return `data:image/png;base64,${compact}`;
+  }
+  return null;
+}
 
 function formatViewer(kind: string, input: string): string {
   try {

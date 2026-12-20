@@ -11,7 +11,7 @@ cd "$ROOT"
 
 PORT=3005
 DEV_URL="http://127.0.0.1:$PORT"
-APP_DIR="/tmp/Askable.app"
+APP_DIR="$HOME/Applications/Askable.app"
 BIN="$APP_DIR/Contents/MacOS/Askable"
 LAUNCHER="$APP_DIR/Contents/MacOS/Askable-launch"
 VITE_LOG="/tmp/askable-vite.log"
@@ -97,11 +97,11 @@ ensureAppBundle() {
   cat > "$LAUNCHER" <<EOF
 #!/bin/bash
 DIR="\$(cd "\$(dirname "\$0")" && pwd)"
-export FRONTEND_DEVSERVER_URL="$DEV_URL"
 export NO_PROXY=127.0.0.1,localhost
-# Vite 未就绪时等一会儿，避免 Wails FATAL
+# Vite 在线时连本地开发服务器；未启动时自动回退内嵌静态资源，避免直接退出
 for i in 1 2 3 4 5 6 7 8 9 10; do
   if curl -fsS --max-time 0.3 "$DEV_URL" >/dev/null 2>&1; then
+    export FRONTEND_DEVSERVER_URL="$DEV_URL"
     break
   fi
   sleep 0.3
@@ -110,6 +110,11 @@ exec "\$DIR/Askable" "\$@"
 EOF
   chmod +x "$LAUNCHER"
   xattr -cr "$APP_DIR" 2>/dev/null || true
+  LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  if [ -x "$LSREG" ]; then
+    "$LSREG" -u /tmp/Askable.app 2>/dev/null || true
+    "$LSREG" -f "$APP_DIR" 2>/dev/null || true
+  fi
 }
 
 startApp() {

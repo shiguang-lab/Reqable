@@ -3,16 +3,34 @@ package service
 import (
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 
+	"github.com/askable/askable/app/entitlement"
 	"github.com/askable/askable/engine/model"
+	"github.com/askable/askable/engine/privacy"
 )
 
 // LocalAPI serves Askable-compatible local HTTP routes on the proxy port
 // (used by MCP servers / CLI tools over stdio → HTTP).
 type LocalAPI struct {
-	Rewrite *RewriteService
+	Rewrite     *RewriteService
+	Entitlement *entitlement.Manager
+	Settings    *SettingsService
+}
+
+func (a *LocalAPI) exportValue(v any) any {
+	if a == nil || a.Entitlement == nil || !a.Entitlement.HasFeature(entitlement.FeatureDataMasking) {
+		return v
+	}
+	if a.Settings != nil {
+		enabled := a.Settings.GetPrefs().DataMasking
+		if enabled != nil && !*enabled {
+			return v
+		}
+	}
+	return privacy.MaskExport(v)
 }
 
 // Serve handles a direct local request. Returns true when the path was claimed.
@@ -24,11 +42,21 @@ func (a *LocalAPI) Serve(w http.ResponseWriter, r *http.Request) bool {
 	if !strings.HasPrefix(p, "/capture/rewrite") {
 		return false
 	}
+	if !requestFromLoopback(r) {
+		writeAPIError(w, http.StatusForbidden, "local API is limited to loopback clients")
+		return true
+	}
+	if a.Entitlement != nil {
+		if err := a.Entitlement.RequireFeature(entitlement.FeatureLocalAPI); err != nil {
+			writeAPIError(w, http.StatusForbidden, err.Error())
+			return true
+		}
+	}
 	switch {
 	case p == "/capture/rewrite" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, a.Rewrite.BuildMCPConfig())
+		writeJSON(w, http.StatusOK, a.exportValue(a.Rewrite.BuildMCPConfig()))
 	case p == "/capture/rewrite/list" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, a.Rewrite.GetConfig().Rules)
+		writeJSON(w, http.StatusOK, a.exportValue(a.Rewrite.GetConfig().Rules))
 	case p == "/capture/rewrite/on" && r.Method == http.MethodPost:
 		a.handleSetEnabled(w, true)
 	case p == "/capture/rewrite/off" && r.Method == http.MethodPost:
@@ -115,7 +143,7 @@ func (a *LocalAPI) handleLookup(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusNotFound, "Rewrite with id "+payload.ID+" not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, rule)
+	writeJSON(w, http.StatusOK, a.exportValue(rule))
 }
 
 func (a *LocalAPI) handleCreate(w http.ResponseWriter, r *http.Request) {
@@ -148,7 +176,7 @@ func (a *LocalAPI) handleCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	created := findNewestRule(cfg.Rules, rule.Name, rule.URL)
-	writeJSON(w, http.StatusOK, created)
+	writeJSON(w, http.StatusOK, a.exportValue(created))
 }
 
 func (a *LocalAPI) handleUpdate(w http.ResponseWriter, r *http.Request) {
@@ -305,6 +333,18 @@ func findNewestFolder(folders []model.RewriteFolder, name string) model.RewriteF
 		return folders[len(folders)-1]
 	}
 	return best
+}
+
+func requestFromLoopback(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(r.RemoteAddr)
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func readBody(r *http.Request) ([]byte, error) {

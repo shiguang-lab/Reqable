@@ -261,19 +261,96 @@ textarea,
   display: none;
 }
 
-.os-theme-askable {
-  --os-size: 5px;
-  --os-padding-perpendicular: 0px;
-  --os-padding-axis: 0px;
+.os-scrollbar.os-theme-askable {
+  z-index: 25;
+  --os-size: 10px;
+  --os-padding-perpendicular: 1px;
+  --os-padding-axis: 2px;
   --os-track-border-radius: 4px;
   --os-track-bg: transparent;
   --os-track-bg-hover: transparent;
   --os-track-bg-active: transparent;
   --os-handle-border-radius: 4px;
-  --os-handle-bg: rgba(160, 160, 160, 0.18);
-  --os-handle-bg-hover: rgba(160, 160, 160, 0.38);
-  --os-handle-bg-active: rgba(160, 160, 160, 0.48);
+  --os-handle-bg: rgba(180, 180, 185, 0.32);
+  --os-handle-bg-hover: rgba(180, 180, 185, 0.55);
+  --os-handle-bg-active: rgba(180, 180, 185, 0.72);
   --os-handle-min-size: 24px;
+  --os-handle-perpendicular-size: 5px;
+  --os-handle-perpendicular-size-hover: 8px;
+  --os-handle-perpendicular-size-active: 8px;
+  --os-handle-interactive-area-offset: 4px;
+}
+
+/* Keep vertical overlay scrollbar reaching the bottom even when horizontal overflow exists,
+   since horizontal scrollbar already reserves `right: var(--os-size)`. */
+.os-scrollbar.os-theme-askable.os-scrollbar-vertical {
+  bottom: 0;
+}
+
+:root[data-theme='light'] .os-scrollbar.os-theme-askable {
+  --os-handle-bg: rgba(100, 116, 139, 0.32);
+  --os-handle-bg-hover: rgba(100, 116, 139, 0.50);
+  --os-handle-bg-active: rgba(100, 116, 139, 0.65);
+}
+
+.askable-traffic-row {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: grid;
+  height: 24px;
+  width: 100%;
+  cursor: pointer;
+  align-items: center;
+  font-size: var(--fs-base);
+  contain: layout style;
+}
+
+.askable-traffic-row:hover {
+  background-color: var(--bg-hover);
+}
+
+.askable-traffic-row--selected,
+.askable-traffic-row--selected:hover {
+  background-color: var(--bg-selected);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.askable-traffic-row--hl,
+.askable-traffic-row--hl * {
+  color: var(--row-hl-color) !important;
+}
+
+.askable-traffic-row--strike {
+  text-decoration: line-through;
+}
+
+.askable-traffic-cell {
+  min-width: 0;
+  overflow: hidden;
+  padding: 0 0.625rem;
+}
+
+.askable-traffic-cell--dot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  padding: 0;
+}
+
+.askable-cell-text {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--fs-base);
+  color: var(--text-primary);
+}
+
+.askable-cell-text--mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
 }
 
 input:focus,
@@ -312,10 +389,24 @@ body.force-resize-cursor * {
   animation: askable-ripple-enter 520ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
 }
 
+@keyframes askable-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-spin {
+  animation: askable-spin 0.85s linear infinite;
+}
+
 /* react-resizable-panels 的 Separator 只接受 className，
    伪元素（扩大命中区）和 hover / active 状态只能由原生 CSS 提供 */
 .askable-resizable-handle {
   position: relative;
+  z-index: 26;
   flex-shrink: 0;
   background: var(--border-subtle);
   outline: none;
@@ -329,6 +420,21 @@ body.force-resize-cursor * {
   background: #6e6e73;
 }
 
+.askable-resizable-handle::before {
+  content: '';
+  position: absolute;
+  border-radius: 9999px;
+  background: #626266;
+  pointer-events: none;
+  z-index: 21;
+  transition: background-color 150ms;
+}
+
+.askable-resizable-handle:hover::before,
+.askable-resizable-handle[data-separator='active']::before {
+  background: #8a8a8e;
+}
+
 .askable-resizable-handle::after {
   content: '';
   position: absolute;
@@ -340,10 +446,18 @@ body.force-resize-cursor * {
   width: 100%;
 }
 
+.askable-resizable-handle--horizontal::before {
+  left: 50%;
+  top: -1px;
+  transform: translateX(-50%);
+  width: 24px;
+  height: 3px;
+}
+
 .askable-resizable-handle--horizontal::after {
   left: 0;
   right: 0;
-  top: -5px;
+  top: -2px;
   bottom: -5px;
 }
 
@@ -352,10 +466,18 @@ body.force-resize-cursor * {
   height: 100%;
 }
 
+.askable-resizable-handle--vertical::before {
+  top: 50%;
+  left: -1px;
+  transform: translateY(-50%);
+  width: 3px;
+  height: 24px;
+}
+
 .askable-resizable-handle--vertical::after {
   top: 0;
   bottom: 0;
-  left: -5px;
+  left: -2px;
   right: -5px;
 }
 

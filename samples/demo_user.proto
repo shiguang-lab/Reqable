@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package demo.v1;
+
+option go_package = "demo/v1;demov1";
+
+service UserService {
+  // 一元：输入 + 输出
+  rpc GetUser (GetUserRequest) returns (GetUserResponse);
+  // 仅输出（服务端流）
+  rpc ListUsers (ListUsersRequest) returns (stream GetUserResponse);
+  // 仅输入（客户端流）
+  rpc CreateUsers (stream CreateUserRequest) returns (CreateUserResponse);
+  // 双向流：输入 + 输出
+  rpc Chat (stream ChatMessage) returns (stream ChatMessage);
+}
+
+message GetUserRequest { string id = 1; }
+message GetUserResponse { string id = 1; string name = 2; string email = 3; }
+message ListUsersRequest { int32 page = 1; int32 page_size = 2; }
+message CreateUserRequest { string name = 1; string email = 2; }
+message CreateUserResponse { string id = 1; }
+message ChatMessage { string text = 1; }

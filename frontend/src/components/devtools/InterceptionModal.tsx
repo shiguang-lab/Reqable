@@ -4,7 +4,9 @@ import { TextArea, TextInput } from '../ui/input';
 import ButtonBase from '@mui/material/ButtonBase';
 import React, { useEffect, useState } from 'react';
 import { ArrowDownLeft, ArrowUpRight, Bug, Columns2, Gauge, Plane, Plus, ShieldCheck, Trash2 } from 'lucide-react';
-import { useAppStore } from '../../store/appStore';
+import { api } from '../../services/api';
+import { parseGatewayHostPortFromUrl, useAppStore } from '../../store/appStore';
+import type { GatewayRule } from '../../types/models';
 import { Checkbox, AskableModal, AskableModalActionButton, Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
   Scrollbar,
 } from '../ui';
@@ -12,7 +14,7 @@ import { Checkbox, AskableModal, AskableModalActionButton, Select, SelectContent
 const TABS: { id: 'breakpoint' | 'gateway' | 'mirror' | 'throttle' | 'proxy_chain'; label: string; icon: React.ReactNode }[] = [
   { id: 'breakpoint', label: '断点', icon: <Bug size={ICON_SM} /> },
   { id: 'gateway', label: '网关 / 访问控制', icon: <ShieldCheck size={ICON_SM} /> },
-  { id: 'mirror', label: '镜像 / 反向代理', icon: <Columns2 size={ICON_SM} /> },
+  { id: 'mirror', label: '镜像', icon: <Columns2 size={ICON_SM} /> },
   { id: 'throttle', label: '网络限制', icon: <Gauge size={ICON_SM} /> },
   { id: 'proxy_chain', label: '二级代理', icon: <Plane size={ICON_SM} /> },
 ];
@@ -27,6 +29,8 @@ export const InterceptionModal: React.FC = () => {
   const prefs = useAppStore((s) => s.prefs);
   const setSecondaryProxy = useAppStore((s) => s.setSecondaryProxy);
   const showToast = useAppStore((s) => s.showToast);
+  const openGatewayManager = useAppStore((s) => s.openGatewayManager);
+  const openMirrorManager = useAppStore((s) => s.openMirrorManager);
 
   // New rule inputs
   const [bpUrl, setBpUrl] = useState('*');
@@ -36,14 +40,14 @@ export const InterceptionModal: React.FC = () => {
   const [gwUrl, setGwUrl] = useState('');
   const [gwAction, setGwAction] = useState<'block' | 'allow'>('block');
 
-  const [mrSrc, setMrSrc] = useState('');
-  const [mrDst, setMrDst] = useState('http://127.0.0.1:8080');
-
   const [latencyMs, setLatencyMs] = useState(String(config.throttling.latencyMs));
   const [downKbps, setDownKbps] = useState(String(config.throttling.downloadKbps));
   const [upKbps, setUpKbps] = useState(String(config.throttling.uploadKbps));
 
   const [secProxy, setSecProxy] = useState(prefs.secondaryProxyUrl ?? '');
+  const [secRules, setSecRules] = useState(prefs.secondaryProxyRules ?? []);
+  const [rulePattern, setRulePattern] = useState('');
+  const [ruleUrl, setRuleUrl] = useState('');
 
   // Active Breakpoint hit draft
   const firstHit = pendingBreakpoints[0] ?? null;
@@ -60,7 +64,8 @@ export const InterceptionModal: React.FC = () => {
 
   useEffect(() => {
     setSecProxy(prefs.secondaryProxyUrl ?? '');
-  }, [prefs.secondaryProxyUrl, activeTab]);
+    setSecRules(prefs.secondaryProxyRules ?? []);
+  }, [prefs.secondaryProxyUrl, prefs.secondaryProxyRules, activeTab]);
 
   useEffect(() => {
     if (!firstHit) return;
@@ -291,12 +296,48 @@ export const InterceptionModal: React.FC = () => {
 
         {currentTab === 'gateway' && (
           <>
-            <Box sx={{ display: 'flex', cursor: 'pointer', alignItems: 'center', gap: '0.5rem', fontSize: 'var(--fs-lg)', color: 'var(--text-primary)', ml: '-5px' }}>
-              <Checkbox
-                checked={config.gatewayEnabled}
-                onCheckedChange={(v) => void saveConfig({ ...config, gatewayEnabled: Boolean(v) })}
-              />
-              <Box component="span">启用网关与访问控制规则</Box>
+            <Box
+              sx={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: '0.5rem',
+                ml: '-5px',
+              }}
+            >
+              <Box
+                sx={{
+                  display: 'flex',
+                  cursor: 'pointer',
+                  alignItems: 'center',
+                  gap: '0.5rem',
+                  fontSize: 'var(--fs-lg)',
+                  color: 'var(--text-primary)',
+                }}
+              >
+                <Checkbox
+                  checked={config.gatewayEnabled}
+                  onCheckedChange={(v) => void saveConfig({ ...config, gatewayEnabled: Boolean(v) })}
+                />
+                <Box component="span">启用网关与访问控制规则</Box>
+              </Box>
+              <ButtonBase
+                type="button"
+                onClick={() => openGatewayManager()}
+                sx={{
+                  height: '1.75rem',
+                  cursor: 'pointer',
+                  borderRadius: '0.25rem',
+                  border: '1px solid #454547',
+                  backgroundColor: '#2d2d30',
+                  px: '0.625rem',
+                  fontSize: 'var(--fs-base)',
+                  color: 'var(--text-primary)',
+                  '&:hover': { backgroundColor: 'var(--bg-hover)' },
+                }}
+              >
+                管理规则
+              </ButtonBase>
             </Box>
 
             <Box sx={{ display: 'flex', alignItems: 'center', gap: '0.5rem', borderRadius: '6px', border: '1px solid var(--border-subtle)', borderColor: '#454547', backgroundColor: '#252527', p: '0.5rem', ml: '-5px' }}>
@@ -321,20 +362,25 @@ export const InterceptionModal: React.FC = () => {
                 type="button"
                 onClick={() => {
                   if (!gwUrl.trim()) return;
+                  const pattern = gwUrl.trim();
+                  const { host, port } = parseGatewayHostPortFromUrl(pattern);
+                  const rule: GatewayRule = {
+                    id: `gw_${Date.now()}`,
+                    name: pattern,
+                    enabled: true,
+                    layer: 'L7',
+                    matchType: 'domain',
+                    action: gwAction,
+                    entries: host
+                      ? [{ enabled: true, host, port }]
+                      : [{ enabled: true, host: pattern, port: '' }],
+                    url: pattern,
+                    wildcard: true,
+                  };
                   void saveConfig({
                     ...config,
                     gatewayEnabled: true,
-                    gatewayRules: [
-                      ...config.gatewayRules,
-                      {
-                        id: `gw_${Date.now()}`,
-                        name: gwUrl.trim(),
-                        enabled: true,
-                        url: gwUrl.trim(),
-                        wildcard: true,
-                        action: gwAction,
-                      },
-                    ],
+                    gatewayRules: [...config.gatewayRules, rule],
                   });
                   setGwUrl('');
                 }}
@@ -403,100 +449,49 @@ export const InterceptionModal: React.FC = () => {
         )}
 
         {currentTab === 'mirror' && (
-          <>
-            <Box sx={{ display: 'flex', cursor: 'pointer', alignItems: 'center', gap: '0.5rem', fontSize: 'var(--fs-lg)', color: 'var(--text-primary)', ml: '-5px' }}>
+          <Box
+            sx={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '0.5rem',
+              ml: '-5px',
+            }}
+          >
+            <Box
+              sx={{
+                display: 'flex',
+                cursor: 'pointer',
+                alignItems: 'center',
+                gap: '0.5rem',
+                fontSize: 'var(--fs-lg)',
+                color: 'var(--text-primary)',
+              }}
+            >
               <Checkbox
                 checked={config.mirrorEnabled}
                 onCheckedChange={(v) => void saveConfig({ ...config, mirrorEnabled: Boolean(v) })}
               />
-              <Box component="span">启用镜像与域名映射（本地联调）</Box>
+              <Box component="span">启用镜像</Box>
             </Box>
-
-            <Box sx={{ display: 'flex', flexDirection: 'column', gap: '0.5rem', borderRadius: '6px', border: '1px solid var(--border-subtle)', borderColor: '#454547', backgroundColor: '#252527', p: '0.625rem' }}>
-              <TextInput
-                value={mrSrc}
-                onChange={(e) => setMrSrc(e.target.value)}
-                placeholder="源 URL 通配符，如 https://api.prod.com/*"
-                sx={{ fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums', height: '1.75rem', borderRadius: '0.25rem', border: '1px solid var(--border-subtle)', borderColor: '#3e3e40', backgroundColor: '#1e1e20', px: '0.5rem', fontSize: 'var(--fs-base)', color: 'var(--text-primary)', outline: 'none' }}
-              />
-              <Box sx={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-                <TextInput
-                  value={mrDst}
-                  onChange={(e) => setMrDst(e.target.value)}
-                  placeholder="目标地址，如 http://127.0.0.1:8080"
-                  sx={{ fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums', height: '1.75rem', minWidth: 0, flex: '1 1 0%', borderRadius: '0.25rem', border: '1px solid var(--border-subtle)', borderColor: '#3e3e40', backgroundColor: '#1e1e20', px: '0.5rem', fontSize: 'var(--fs-base)', color: 'var(--text-primary)', outline: 'none' }}
-                />
-                <ButtonBase
-                  type="button"
-                  onClick={() => {
-                    if (!mrSrc.trim() || !mrDst.trim()) return;
-                    void saveConfig({
-                      ...config,
-                      mirrorEnabled: true,
-                      mirrorRules: [
-                        ...config.mirrorRules,
-                        {
-                          id: `mr_${Date.now()}`,
-                          name: `${mrSrc.trim()} -> ${mrDst.trim()}`,
-                          enabled: true,
-                          sourceUrl: mrSrc.trim(),
-                          wildcard: true,
-                          targetUrl: mrDst.trim(),
-                        },
-                      ],
-                    });
-                    setMrSrc('');
-                  }}
-                  sx={{ display: 'inline-flex', height: '1.75rem', cursor: 'pointer', alignItems: 'center', gap: '0.25rem', borderRadius: '0.25rem', backgroundColor: 'var(--accent)', px: '0.625rem', fontSize: 'var(--fs-base)', fontWeight: 500, color: '#ffffff' }}
-                >
-                  <Plus size={ICON_SM} />
-                  添加映射
-                </ButtonBase>
-              </Box>
-            </Box>
-
-            <Box sx={{ display: 'flex', flexDirection: 'column', gap: '0.375rem' }}>
-              {config.mirrorRules.length === 0 ? (
-                <Box sx={{ py: '1.5rem', textAlign: 'center', fontSize: 'var(--fs-base)', color: 'var(--text-muted)' }}>暂无镜像映射规则</Box>
-              ) : (
-                config.mirrorRules.map((r) => (
-                  <Box
-                    key={r.id}
-                    sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '0.5rem', borderRadius: '5px', border: '1px solid var(--border-subtle)', borderColor: '#424244', backgroundColor: '#29292b', px: '0.75rem', py: '0.5rem' }}
-                  >
-                    <Box sx={{ display: 'flex', minWidth: 0, flex: '1 1 0%', cursor: 'pointer', alignItems: 'center', gap: '0.5rem', ml: '-5px' }}>
-                      <Checkbox
-                        checked={r.enabled}
-                        onCheckedChange={(v) =>
-                          void saveConfig({
-                            ...config,
-                            mirrorRules: config.mirrorRules.map((x) =>
-                              x.id === r.id ? { ...x, enabled: Boolean(v) } : x
-                            ),
-                          })
-                        }
-                      />
-                      <Box component="span" sx={{ fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 'var(--fs-base)', color: 'var(--text-primary)' }}>
-                        {r.sourceUrl} → {r.targetUrl}
-                      </Box>
-                    </Box>
-                    <ButtonBase
-                      type="button"
-                      onClick={() =>
-                        void saveConfig({
-                          ...config,
-                          mirrorRules: config.mirrorRules.filter((x) => x.id !== r.id),
-                        })
-                      }
-                      sx={{ cursor: 'pointer', p: '0.25rem', color: 'var(--text-muted)', '&:hover': { color: 'var(--danger-red)' } }}
-                    >
-                      <Trash2 size={ICON_SM} />
-                    </ButtonBase>
-                  </Box>
-                ))
-              )}
-            </Box>
-          </>
+            <ButtonBase
+              type="button"
+              onClick={() => openMirrorManager()}
+              sx={{
+                height: '1.75rem',
+                cursor: 'pointer',
+                borderRadius: '0.25rem',
+                border: '1px solid #454547',
+                backgroundColor: '#2d2d30',
+                px: '0.625rem',
+                fontSize: 'var(--fs-base)',
+                color: 'var(--text-primary)',
+                '&:hover': { backgroundColor: 'var(--bg-hover)' },
+              }}
+            >
+              管理规则
+            </ButtonBase>
+          </Box>
         )}
 
         {currentTab === 'throttle' && (
@@ -598,7 +593,7 @@ export const InterceptionModal: React.FC = () => {
         {currentTab === 'proxy_chain' && (
           <Box sx={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
             <Box sx={{ fontSize: 'var(--fs-base)', color: 'var(--text-secondary)' }}>
-              配置上游二级代理后，本机捕获的所有请求在解密并处理规则后将转发至指定代理服务器。留空保存即可关闭。
+              默认上游代理用于所有未单独匹配的请求。也可以按主机添加规则，例如 *.example.com。留空保存即可关闭默认上游。
             </Box>
             <TextInput
               value={secProxy}
@@ -627,6 +622,65 @@ export const InterceptionModal: React.FC = () => {
                 </ButtonBase>
               )}
             </Box>
+            {secRules.map((rule) => (
+              <Box key={rule.id} sx={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <Checkbox
+                  checked={rule.enabled}
+                  onCheckedChange={(checked) => {
+                    const next = secRules.map((item) => item.id === rule.id ? { ...item, enabled: checked } : item);
+                    setSecRules(next);
+                    void api.setSecondaryProxyRules(next).then((saved) => {
+                      setSecRules(saved);
+                      void api.getPrefs().then((prefsSaved) => useAppStore.setState({ prefs: prefsSaved }));
+                    }).catch((err: Error) => showToast(err.message));
+                  }}
+                />
+                <Box sx={{ flex: 1, minWidth: 0, fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-sm)', color: 'var(--text-primary)' }}>
+                  {(rule.pattern || '*')} → {rule.url}
+                </Box>
+                <ButtonBase
+                  type="button"
+                  onClick={() => {
+                    const next = secRules.filter((item) => item.id !== rule.id);
+                    void api.setSecondaryProxyRules(next).then((saved) => {
+                      setSecRules(saved);
+                      void api.getPrefs().then((prefsSaved) => useAppStore.setState({ prefs: prefsSaved }));
+                    }).catch((err: Error) => showToast(err.message));
+                  }}
+                  sx={{ color: 'var(--text-secondary)', fontSize: 'var(--fs-sm)' }}
+                >
+                  删除
+                </ButtonBase>
+              </Box>
+            ))}
+            <TextInput
+              value={rulePattern}
+              onChange={(e) => setRulePattern(e.target.value)}
+              placeholder="主机匹配，例如 *.example.com，留空表示全部"
+              sx={{ fontFamily: 'var(--font-mono)', height: '2.25rem', borderRadius: '5px', border: '1px solid #464648', backgroundColor: '#232325', px: '0.75rem', fontSize: 'var(--fs-base)', color: '#ffffff', outline: 'none' }}
+            />
+            <TextInput
+              value={ruleUrl}
+              onChange={(e) => setRuleUrl(e.target.value)}
+              placeholder="该规则的上游代理地址"
+              sx={{ fontFamily: 'var(--font-mono)', height: '2.25rem', borderRadius: '5px', border: '1px solid #464648', backgroundColor: '#232325', px: '0.75rem', fontSize: 'var(--fs-base)', color: '#ffffff', outline: 'none' }}
+            />
+            <ButtonBase
+              type="button"
+              onClick={() => {
+                const next = [...secRules, { id: '', name: rulePattern || '默认', enabled: true, pattern: rulePattern, url: ruleUrl }];
+                void api.setSecondaryProxyRules(next).then((saved) => {
+                  setSecRules(saved);
+                  setRulePattern('');
+                  setRuleUrl('');
+                  void api.getPrefs().then((prefsSaved) => useAppStore.setState({ prefs: prefsSaved }));
+                  showToast('二级代理规则已保存');
+                }).catch((err: Error) => showToast(err.message || '保存失败'));
+              }}
+              sx={{ alignSelf: 'flex-start', cursor: 'pointer', borderRadius: '5px', border: '1px solid #464648', px: '0.75rem', py: '0.375rem', fontSize: 'var(--fs-base)', color: 'var(--text-primary)' }}
+            >
+              添加规则
+            </ButtonBase>
           </Box>
         )}
       </Scrollbar>

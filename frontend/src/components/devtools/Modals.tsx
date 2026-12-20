@@ -4,10 +4,23 @@ import { TextArea, TextInput } from '../ui/input';
 import ButtonBase from '@mui/material/ButtonBase';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
-  BookOpen,
+  applyIndent,
+  CODEGEN_TARGETS,
+  codegenLanguage,
+  generateCodeFromParts,
+  generateRequestCode,
+} from '../../lib/codegen';
+import { buildCurlFromParts } from '../../lib/curl';
+import { downloadText, useWorkspaceStore } from '../../store/workspaceStore';
+import type { TrafficRecord } from '../../types/models';
+import { ColoredURL } from '../atoms/ColoredURL';
+import { CodeViewer } from './CodeViewer';
+import { QrPanel } from './QrWindow';
+import {
+  ArrowLeft,
   BookmarkPlus,
-  Bug,
   CheckCircle2,
+  ChevronDown,
   Columns2,
   Copy,
   Download,
@@ -15,16 +28,18 @@ import {
   EyeOff,
   FileCode2,
   Folder,
+  FolderPlus,
   Gauge,
   Github,
   Globe,
-  HelpCircle,
+  KeyRound,
   Keyboard,
   LayoutTemplate,
   Lock,
   LockOpen,
   MessageCircle,
   MessageSquarePlus,
+  PackageOpen,
   Palette,
   Plane,
   Play,
@@ -33,6 +48,7 @@ import {
   RefreshCw,
   Repeat2,
   Send,
+  Settings,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -47,13 +63,23 @@ import {
   Zap,
 } from 'lucide-react';
 import { api } from '../../services/api';
-import { useAppStore } from '../../store/appStore';
+import { useAppStore, type RestTabState } from '../../store/appStore';
 import { ACCENT_PRESETS } from '../atoms/Badges';
-import { DeviceSearchLoading, GLYPH, AskableGlyph } from '../atoms/AskableIcons';
-import { Button, Dialog, DialogContent, DialogHeader, DialogTitle, AskableModal, AskableModalActionButton, Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
+import {
+  AskableGlyph,
+  BreakpointStatusIcon,
+  DeviceSearchLoading,
+  GatewayStatusIcon,
+  GLYPH,
+  MirrorStatusIcon,
+  ScriptWrapIcon,
+} from '../atoms/AskableIcons';
+import { CaretDown } from '../ui/Caret';
+import { Button, Checkbox, Dialog, DialogContent, DialogHeader, DialogTitle, AskableModal, AskableModalActionButton, HttpMethodSelect, Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
   Scrollbar,
 } from '../ui';
 import type { AndroidCertStatus, AndroidDevice, CAStatus } from '../../types/models';
+import type { AutoHighlightColorId, AutoHighlightRule } from '../../store/appStore';
 
 type CertPlatform = 'Android' | 'iOS' | 'Firefox' | 'Magisk' | 'Java VM';
 
@@ -75,7 +101,6 @@ export const CertModal: React.FC = () => {
   const [installError, setInstallError] = useState<string | null>(null);
   const [tab, setTab] = useState<'auto' | 'manual'>('auto');
   const [platform, setPlatform] = useState<CertPlatform | null>(null);
-  const [showHelp, setShowHelp] = useState(false);
   const [javaHome, setJavaHome] = useState('');
   const [adbPath, setAdbPath] = useState('');
   const [showAdbConfig, setShowAdbConfig] = useState(false);
@@ -121,7 +146,6 @@ export const CertModal: React.FC = () => {
     setInstallError(null);
     if (open) {
       setPlatform(null);
-      setShowHelp(false);
       setShowAdbConfig(false);
       setAndroidDevices([]);
       setAndroidStatus(null);
@@ -202,36 +226,16 @@ export const CertModal: React.FC = () => {
       title={modalTitle}
       width={600}
       height={modalHeight}
-      footerExtra={
-        showHelp ? (
-          <Box sx={[{ mx: '1rem', mt: '0.375rem', borderRadius: '5px', border: '1px solid var(--border-subtle)', borderColor: '#454548', backgroundColor: '#2B2B2B', px: '0.75rem', py: '0.5rem', fontSize: 'var(--fs-sm)', color: 'var(--text-secondary)' }, { display: 'inline-flex', height: '1.75rem', width: '1.75rem', cursor: 'pointer', alignItems: 'center', justifyContent: 'center', borderRadius: '0.25rem', color: 'var(--text-secondary)', '&:hover': { backgroundColor: 'var(--bg-hover)', color: 'var(--text-primary)' } }, { display: 'inline-flex', height: '1.75rem', width: '1.75rem', cursor: 'pointer', alignItems: 'center', justifyContent: 'center', borderRadius: '0.25rem', color: 'var(--text-secondary)', '&:hover': { backgroundColor: 'var(--bg-hover)', color: 'var(--text-primary)' } }]}>
-            若抓包仍提示 SSL 握手失败，请确认设备与本机处于同一局域网并已完成 Root CA 信任。
-          </Box>
-        ) : undefined
-      }
       footerLeft={
-        <>
-          {platform !== 'Java VM' && (
-            <ButtonBase
-              type="button"
-              onClick={() => setShowHelp((v) => !v)}
-              
-              title="帮助"
-            >
-              <HelpCircle size={ICON_MD} />
-            </ButtonBase>
-          )}
-          {platform === 'iOS' && (
-            <ButtonBase
-              type="button"
-              onClick={downloadCert}
-              
-              title="导出证书"
-            >
-              <Download size={ICON_MD} />
-            </ButtonBase>
-          )}
-        </>
+        platform === 'iOS' ? (
+          <ButtonBase
+            type="button"
+            onClick={downloadCert}
+            title="导出证书"
+          >
+            <Download size={ICON_MD} />
+          </ButtonBase>
+        ) : undefined
       }
       footerRight={
         <>
@@ -244,7 +248,6 @@ export const CertModal: React.FC = () => {
             onClick={() => {
               if (platform) {
                 setPlatform(null);
-                setShowHelp(false);
               } else {
                 setOpen(false);
               }
@@ -472,13 +475,24 @@ export const CertModal: React.FC = () => {
                         known: Boolean(androidStatus?.userKnown),
                         installed: Boolean(androidStatus?.userInstalled),
                         message: androidStatus?.userMessage || '未知证书安装状态',
-                        actionLabel: '查看指引',
+                        actionLabel: androidStatus?.userInstalled ? '重新推送' : '推送安装',
                         actionDisabled: false,
                         actionIcon: <ExternalLink size={ICON_SM} />,
-                        onAction: () =>
-                          showToast(
-                            '用户证书安装：导出 CA → 传到手机 → 设置中安装。Android 7+ 普通 App 仍可能不信任用户证书，调试建议配合系统证书/Magisk。'
-                          ),
+                        onAction: () => {
+                          void (async () => {
+                            try {
+                              const result = await api.installAndroidUserCert(
+                                adbPath || androidStatus?.adbPath || '',
+                                selectedAndroidSerial || androidStatus?.device.serial || '',
+                                proxyStatus.port || 9000
+                              );
+                              showToast(result.message || '证书已推送，请在手机上确认安装');
+                              await refreshAndroidDevices(adbPath || result.adbPath || '');
+                            } catch (err: any) {
+                              showToast(String(err?.message ?? err ?? '推送安装失败'));
+                            }
+                          })();
+                        },
                       },
                     ].map((card) => (
                       <Box
@@ -500,7 +514,7 @@ export const CertModal: React.FC = () => {
                           {card.installed ? (
                             <CheckCircle2 size={44} style={{ color: 'var(--askable-green)' }} strokeWidth={2} />
                           ) : (
-                            <HelpCircle size={44} style={{ color: 'var(--warn-yellow)' }} strokeWidth={2} />
+                            <ShieldAlert size={44} style={{ color: 'var(--warn-yellow)' }} strokeWidth={2} />
                           )}
                           <Box sx={{ mt: '0.75rem', fontSize: 'var(--fs-lg)', fontWeight: 500, color: 'var(--text-primary)', textAlign: 'center' }}>
                             {card.message}
@@ -581,11 +595,13 @@ export const CertModal: React.FC = () => {
                 <Box sx={{ fontSize: 'var(--fs-lg)', fontWeight: 500, color: 'var(--text-primary)' }}>2. 在iOS设备上下载CA证书</Box>
                 <Box sx={{ mt: '0.25rem', display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: 'var(--fs-base)', color: 'var(--text-secondary)' }}>
                   <Box component="span">手机浏览器打开下载链接:</Box>
-                  <Box component="span" sx={{ color: 'var(--accent)' }}>Askable Proxy CA（本机导出）</Box>
+                  <Box component="span" sx={{ fontFamily: 'var(--font-mono)', color: 'var(--accent)' }}>
+                    {`http://${proxyStatus.host}:${proxyStatus.port}/ca.crt`}
+                  </Box>
                   <ButtonBase
                     type="button"
                     onClick={() => {
-                      void navigator.clipboard.writeText('Askable Proxy CA（本机导出）');
+                      void navigator.clipboard.writeText(`http://${proxyStatus.host}:${proxyStatus.port}/ca.crt`);
                       showToast('已复制证书下载链接');
                     }}
                     sx={{ cursor: 'pointer', borderRadius: '0.25rem', p: '0.25rem', color: 'var(--text-secondary)', '&:hover': { backgroundColor: '#38383a', color: 'var(--text-primary)' } }}
@@ -681,7 +697,7 @@ export const CertModal: React.FC = () => {
           ) : (
             <Box sx={{ display: 'flex', flex: '1 1 0%', flexDirection: 'column', justifyContent: 'space-between', px: '1.5rem', py: '1.25rem' }}>
               <Box sx={{ display: 'flex', flex: '1 1 0%', flexDirection: 'column', alignItems: 'center', justifyContent: 'center' }}>
-                <HelpCircle size={44} style={{ color: 'var(--warn-yellow)' }} strokeWidth={2} />
+                <ShieldAlert size={44} style={{ color: 'var(--warn-yellow)' }} strokeWidth={2} />
                 <Box sx={{ mt: '0.75rem', fontSize: 'var(--fs-xl)', fontWeight: 500, color: 'var(--text-primary)' }}>未知证书安装状态</Box>
               </Box>
               <Box>
@@ -797,6 +813,12 @@ export const CommandPaletteModal: React.FC = () => {
   const setMcpModalOpen = useAppStore((s) => s.setMcpModalOpen);
   const setQuickbarModalOpen = useAppStore((s) => s.setQuickbarModalOpen);
   const setInterceptionModalTab = useAppStore((s) => s.setInterceptionModalTab);
+  const openBreakpointManager = useAppStore((s) => s.openBreakpointManager);
+  const openGatewayManager = useAppStore((s) => s.openGatewayManager);
+  const openMirrorManager = useAppStore((s) => s.openMirrorManager);
+  const setReverseProxyModalOpen = useAppStore((s) => s.setReverseProxyModalOpen);
+  const setReportInboxOpen = useAppStore((s) => s.setReportInboxOpen);
+  const setAccessTokenOpen = useAppStore((s) => s.setAccessTokenOpen);
   const setSettingsModalOpen = useAppStore((s) => s.setSettingsModalOpen);
   const toggleSystemProxy = useAppStore((s) => s.toggleSystemProxy);
   const toggleSplitDirection = useAppStore((s) => s.toggleSplitDirection);
@@ -852,24 +874,81 @@ export const CommandPaletteModal: React.FC = () => {
         title: '断点拦截',
         badge: '调试',
         desc: '配置请求/响应断点并实时修改放行或中止流量',
-        icon: <Bug size={ICON_MD} />,
-        run: () => setInterceptionModalTab('breakpoint'),
+        icon: <BreakpointStatusIcon size={ICON_MD} />,
+        run: () => openBreakpointManager(),
       },
       {
         id: 'gateway',
         title: '网关 / 访问控制',
         badge: '规则',
         desc: '拦截或放行匹配 URL 的 HTTP/HTTPS/SOCKS5 流量',
-        icon: <ShieldCheck size={ICON_MD} />,
-        run: () => setInterceptionModalTab('gateway'),
+        icon: <GatewayStatusIcon size={ICON_MD} />,
+        run: () => openGatewayManager(),
       },
       {
         id: 'mirror',
-        title: '镜像 / 反向代理',
+        title: '镜像',
         badge: '规则',
-        desc: '将线上域名流量映射转发到本地调试服务',
-        icon: <Columns2 size={ICON_MD} />,
-        run: () => setInterceptionModalTab('mirror'),
+        desc: '将匹配流量复制转发到另一个地址',
+        icon: <MirrorStatusIcon size={ICON_MD} />,
+        run: () => openMirrorManager(),
+      },
+      {
+        id: 'reverse',
+        title: '反向代理',
+        badge: '代理',
+        desc: '在独立端口接收请求并转发到目标服务',
+        icon: <Repeat2 size={ICON_MD} />,
+        run: () => setReverseProxyModalOpen(true),
+      },
+      {
+        id: 'report',
+        title: '报告服务器',
+        badge: '服务',
+        desc: '查看客户端提交到本地报告服务器的报告',
+        icon: <UploadCloud size={ICON_MD} />,
+        run: () => {
+          void (async () => {
+            const ws = useWorkspaceStore.getState();
+            if (!ws.reportStatus.running) {
+              try {
+                const status = await api.startReportServer(9091);
+                ws.setReportStatus(status);
+              } catch (err) {
+                useAppStore.getState().showToast(String((err as Error)?.message || err));
+                return;
+              }
+            }
+            setReportInboxOpen(true);
+          })();
+        },
+      },
+      {
+        id: 'access_token',
+        title: '访问令牌',
+        badge: '工具',
+        desc: '查看本机 MCP 桥接地址和访问令牌',
+        icon: <KeyRound size={ICON_MD} />,
+        run: () => setAccessTokenOpen(true),
+      },
+      {
+        id: 'script_env',
+        title: '脚本环境',
+        badge: '工具',
+        desc: '查看当前 Python 路径和版本',
+        icon: <FileCode2 size={ICON_MD} />,
+        run: () => {
+          void api.scriptEnvironment().then((env) => {
+            useWorkspaceStore.getState().showInfo('脚本环境', [
+              env.available ? 'Python 可用' : 'Python 不可用',
+              env.pythonPath ? `路径：${env.pythonPath}` : '未找到 Python',
+              env.version || env.message,
+              env.message,
+            ].filter(Boolean));
+          }).catch((err: Error) => {
+            useAppStore.getState().showToast(err.message || '无法读取脚本环境');
+          });
+        },
       },
       {
         id: 'throttle',
@@ -946,6 +1025,12 @@ export const CommandPaletteModal: React.FC = () => {
     ],
     [
       clearTraffic,
+      openBreakpointManager,
+      openGatewayManager,
+      openMirrorManager,
+      setReverseProxyModalOpen,
+      setReportInboxOpen,
+      setAccessTokenOpen,
       openNewRestTab,
       openRewriteManager,
       setCAModalOpen,
@@ -1038,6 +1123,20 @@ export const MCPClientsModal: React.FC = () => {
   const setOpen = useAppStore((s) => s.setMcpModalOpen);
   const mcpClients = useAppStore((s) => s.mcpClients);
   const removeMcpClient = useAppStore((s) => s.removeMcpClient);
+
+  React.useEffect(() => {
+    if (!open) return;
+    void api.listMcpClients().then((clients) => {
+      useAppStore.setState({
+        mcpClients: clients.map((client) => ({
+          id: client.id,
+          name: client.name,
+          transport: client.transport === 'sse' ? 'sse' : 'stdio',
+          connectedAt: client.connectedAt,
+        })),
+      });
+    }).catch(() => undefined);
+  }, [open]);
 
   return (
     <AskableModal
@@ -1137,20 +1236,20 @@ export const EditReplayModal: React.FC = () => {
         </DialogHeader>
         <Box sx={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', p: '1rem' }}>
           <Box sx={{ display: 'flex', gap: '0.5rem' }}>
-            <Select value={method} onValueChange={setMethod}>
-              <SelectTrigger
-                sx={{ height: '2rem', width: 'auto', flexShrink: 0, borderRadius: '4px', borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-input)', px: '0.5rem', fontSize: 'var(--fs-base)', fontWeight: 600, color: 'var(--accent)' }}
-              >
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].map((m) => (
-                  <SelectItem key={m} value={m}>
-                    {m}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+            <HttpMethodSelect
+              value={method}
+              onValueChange={setMethod}
+              triggerSx={{
+                height: '2rem',
+                width: 'auto',
+                flexShrink: 0,
+                borderRadius: '4px',
+                borderColor: 'var(--border-subtle)',
+                backgroundColor: 'var(--bg-input)',
+                px: '0.5rem',
+                fontSize: 'var(--fs-base)',
+              }}
+            />
             <TextInput
               value={url}
               onChange={(e) => setUrl(e.target.value)}
@@ -1197,47 +1296,1323 @@ export const NoteModal: React.FC = () => {
   const [text, setText] = useState('');
 
   useEffect(() => {
-    if (item) setText(item.note);
+    if (item) setText(item.note ?? '');
   }, [item]);
+
+  const close = () => setItem(null);
 
   const handleSave = async () => {
     if (!item) return;
     await setNote(item.id, text.trim());
-    setItem(null);
+    close();
+  };
+
+  const isEdit = Boolean(item?.note?.trim());
+
+  return (
+    <AskableModal
+      open={Boolean(item)}
+      onOpenChange={(o) => !o && close()}
+      title={isEdit ? '编辑备注' : '添加备注'}
+      width={480}
+      showClose={false}
+      bodySx={{
+        // Let the textarea fully cover the inset panel (no inner gap / double ring).
+        p: 0,
+        border: 'none',
+        backgroundColor: 'transparent',
+        overflow: 'hidden',
+      }}
+      footerRight={
+        <>
+          <AskableModalActionButton onClick={close}>取消</AskableModalActionButton>
+          <AskableModalActionButton onClick={() => void handleSave()}>
+            {isEdit ? '完成' : '添加'}
+          </AskableModalActionButton>
+        </>
+      }
+    >
+      <TextArea
+        autoFocus
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+            void handleSave();
+          }
+        }}
+        rows={6}
+        placeholder=""
+        sx={{
+          boxSizing: 'border-box',
+          display: 'block',
+          width: '100%',
+          minHeight: 168,
+          margin: 0,
+          borderRadius: '6px',
+          border: '1px solid #464648 !important',
+          backgroundColor: '#242426',
+          p: '12px 14px',
+          fontSize: 'var(--fs-lg)',
+          fontFamily: 'var(--font-sans)',
+          lineHeight: 1.5,
+          color: 'var(--text-primary)',
+          outline: 'none',
+          resize: 'none',
+          '&:focus': { borderColor: 'var(--accent) !important' },
+        }}
+      />
+    </AskableModal>
+  );
+};
+
+const saveApiLabelSx = {
+  mb: '6px',
+  fontSize: 'var(--fs-base)',
+  fontWeight: 400,
+  lineHeight: 1.3,
+  color: 'var(--text-secondary)',
+} as const;
+
+const saveApiInputSx = {
+  boxSizing: 'border-box',
+  height: '34px',
+  width: '100%',
+  m: 0,
+  borderRadius: '4px',
+  border: '1px solid #464648 !important',
+  backgroundColor: '#242426',
+  px: '10px',
+  fontSize: 'var(--fs-lg)',
+  fontFamily: 'var(--font-sans)',
+  color: 'var(--text-primary)',
+  outline: 'none',
+  '&:hover': { borderColor: '#5a5a5c !important' },
+  '&:focus': { borderColor: 'var(--accent) !important' },
+} as const;
+
+/** Official「保存API」— name + collection picker (Reqable-aligned). */
+export const SaveApiModal: React.FC = () => {
+  const payload = useAppStore((s) => s.saveApiModal);
+  const close = useAppStore((s) => s.closeSaveApiModal);
+  const closeTab = useAppStore((s) => s.closeTab);
+  const showToast = useAppStore((s) => s.showToast);
+  const folders = useWorkspaceStore((s) => s.collectionFolders);
+  const collections = useWorkspaceStore((s) => s.collections);
+  const refreshCollectionFolders = useWorkspaceStore((s) => s.refreshCollectionFolders);
+  const refreshCollections = useWorkspaceStore((s) => s.refreshCollections);
+  const createCollectionFolder = useWorkspaceStore((s) => s.createCollectionFolder);
+  const saveRequest = useWorkspaceStore((s) => s.saveRequest);
+
+  const [name, setName] = useState('');
+  const [currentFolder, setCurrentFolder] = useState<string | null>(null);
+  const [newCollectionOpen, setNewCollectionOpen] = useState(false);
+  const [newCollectionName, setNewCollectionName] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [creating, setCreating] = useState(false);
+
+  useEffect(() => {
+    if (!payload) return;
+    setName(payload.defaultName || '');
+    setCurrentFolder(payload.initialFolder?.trim() || null);
+    setNewCollectionOpen(false);
+    setNewCollectionName('');
+    setSaving(false);
+    void Promise.all([refreshCollectionFolders(), refreshCollections()]);
+  }, [payload, refreshCollectionFolders, refreshCollections]);
+
+  const folderCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const req of collections) {
+      const key = (req.folder || '').trim();
+      if (!key) continue;
+      map.set(key, (map.get(key) || 0) + 1);
+    }
+    return map;
+  }, [collections]);
+
+  const folderApis = useMemo(() => {
+    if (!currentFolder) return [];
+    return collections.filter((r) => (r.folder || '').trim() === currentFolder);
+  }, [collections, currentFolder]);
+
+  // Official: Save stays clickable; missing folder → toast「请选择一个集合目录」
+  const canSave = name.trim().length > 0 && !saving;
+  const canCreate = newCollectionName.trim().length > 0 && !creating;
+
+  const openNewCollection = () => {
+    setNewCollectionName('');
+    setNewCollectionOpen(true);
+  };
+
+  const handleSave = async () => {
+    if (!payload || !canSave) return;
+    if (!currentFolder) {
+      showToast('请选择一个集合目录', { variant: 'error' });
+      return;
+    }
+    setSaving(true);
+    try {
+      const trimmedName = name.trim();
+      let method = payload.method;
+      let url = payload.url;
+      let headers = payload.headers ?? [];
+      let body = payload.body ?? '';
+      let savedId = '';
+
+      if (payload.restTabId) {
+        const tab = useAppStore
+          .getState()
+          .tabs.find((t): t is RestTabState => t.id === payload.restTabId && t.kind === 'rest');
+        let persisted: Partial<RestTabState> = {};
+        if (tab) {
+          method = tab.method;
+          url = tab.url;
+          headers = tab.headers;
+          body = tab.body;
+          savedId = tab.savedRequestId || '';
+          persisted = tab;
+        }
+        if (!savedId) savedId = `req_${Date.now()}`;
+        await saveRequest({
+          id: savedId,
+          folder: currentFolder,
+          name: trimmedName,
+          method,
+          url,
+          headers,
+          body,
+          bodyType: persisted.bodyType,
+          apiKind: persisted.apiKind || 'http',
+          params: persisted.params,
+          scriptEnabled: persisted.scriptEnabled,
+          script: persisted.script,
+          authType: persisted.authType,
+          authUser: persisted.authUser,
+          authPass: persisted.authPass,
+          authToken: persisted.authToken,
+          authKey: persisted.authKey,
+          authValue: persisted.authValue,
+          authApiKeyIn: persisted.authApiKeyIn,
+          authDigestRealm: persisted.authDigestRealm,
+          authDigestAlgorithm: persisted.authDigestAlgorithm,
+          authDigestQop: persisted.authDigestQop,
+          authDigestNonce: persisted.authDigestNonce,
+          authDigestOpaque: persisted.authDigestOpaque,
+          docs: persisted.docs,
+          protocol: persisted.protocol,
+          redirectMax: persisted.redirectMax,
+          proxyMode: persisted.proxyMode,
+          autoSaveHistory: persisted.autoSaveHistory,
+          useCookie: persisted.useCookie,
+          askableIdEnabled: persisted.askableIdEnabled,
+          sslVerify: persisted.sslVerify,
+          omitParamEquals: persisted.omitParamEquals,
+          wsPingIntervalSec: persisted.wsPingIntervalSec,
+          bodyFileName: persisted.bodyFileName,
+          bodyFileSize: persisted.bodyFileSize,
+        });
+        useAppStore.getState().updateRestTab(payload.restTabId, {
+          title: trimmedName,
+          collectionFolder: currentFolder,
+          savedRequestId: savedId,
+          dirty: false,
+        });
+      } else {
+        const detail = payload.recordId
+          ? await api.getRecordDetail(payload.recordId).catch(() => null)
+          : null;
+        savedId = `req_${Date.now()}`;
+        await saveRequest({
+          id: savedId,
+          folder: currentFolder,
+          name: trimmedName,
+          method: detail?.method || payload.method,
+          url: detail?.url || payload.url,
+          headers: detail?.reqHeaders ?? payload.headers ?? [],
+          body: detail?.reqBodyText ?? payload.body ?? '',
+        });
+      }
+      const shouldCloseTab = Boolean(payload.closeTabAfter && payload.restTabId);
+      const tabIdToClose = payload.restTabId;
+      close();
+      if (shouldCloseTab && tabIdToClose) {
+        closeTab(tabIdToClose, { force: true });
+      }
+    } catch (err) {
+      showToast(String((err as Error)?.message || err || '保存失败'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDiscard = () => {
+    const tabId = payload?.restTabId;
+    const shouldClose = Boolean(payload?.closeTabAfter && tabId);
+    close();
+    if (shouldClose && tabId) {
+      closeTab(tabId, { force: true });
+    }
+  };
+
+  const handleCreateCollection = async () => {
+    if (!canCreate) return;
+    setCreating(true);
+    try {
+      const folderName = await createCollectionFolder(newCollectionName.trim());
+      setCurrentFolder(folderName);
+      setNewCollectionOpen(false);
+      setNewCollectionName('');
+    } catch (err) {
+      showToast(String((err as Error)?.message || err || '创建集合失败'));
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const emptyState = (message: string, withCreate?: boolean) => (
+    <Box
+      sx={{
+        display: 'flex',
+        flex: '1 1 0%',
+        flexDirection: 'column',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: '14px',
+        minHeight: 240,
+        px: 2,
+        color: 'var(--text-disabled)',
+      }}
+    >
+      <PackageOpen size={48} strokeWidth={1.25} />
+      <Box sx={{ fontSize: 'var(--fs-lg)' }}>{message}</Box>
+      {withCreate && (
+        <ButtonBase
+          onClick={openNewCollection}
+          sx={{
+            height: 34,
+            px: '16px',
+            borderRadius: '4px',
+            border: '1px solid var(--accent)',
+            color: 'var(--accent)',
+            fontSize: 'var(--fs-base)',
+            fontFamily: 'var(--font-sans)',
+            '&:hover': { backgroundColor: 'color-mix(in srgb, var(--accent) 12%, transparent)' },
+          }}
+        >
+          新建集合
+        </ButtonBase>
+      )}
+    </Box>
+  );
+
+  return (
+    <>
+      <AskableModal
+        open={Boolean(payload)}
+        onOpenChange={(o) => !o && close()}
+        title="保存API"
+        width={560}
+        height={560}
+        showClose={false}
+        bodySx={{
+          p: '14px 16px',
+          display: 'flex',
+          flexDirection: 'column',
+          minHeight: 0,
+        }}
+        footerLeft={
+          payload?.showDiscard ? (
+            <AskableModalActionButton onClick={handleDiscard}>不保存</AskableModalActionButton>
+          ) : null
+        }
+        footerRight={
+          <>
+            <AskableModalActionButton onClick={close}>取消</AskableModalActionButton>
+            <AskableModalActionButton onClick={() => void handleSave()} disabled={!canSave}>
+              {saving ? '保存中…' : '保存'}
+            </AskableModalActionButton>
+          </>
+        }
+      >
+        <Box
+          sx={{
+            display: 'flex',
+            flex: '1 1 0%',
+            flexDirection: 'column',
+            gap: '16px',
+            minHeight: 0,
+          }}
+        >
+          <Box sx={{ flexShrink: 0 }}>
+            <Box component="label" sx={saveApiLabelSx}>
+              名称
+              <Box component="span" sx={{ color: '#ef4444', ml: '2px' }}>
+                *
+              </Box>
+            </Box>
+            <TextInput
+              autoFocus
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              onFocus={(e) => e.currentTarget.select()}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && canSave) void handleSave();
+              }}
+              sx={saveApiInputSx}
+            />
+          </Box>
+
+          <Box
+            sx={{
+              display: 'flex',
+              flex: '1 1 0%',
+              flexDirection: 'column',
+              minHeight: 0,
+            }}
+          >
+            <Box
+              sx={{
+                display: 'flex',
+                flexShrink: 0,
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                mb: '8px',
+                minHeight: 20,
+              }}
+            >
+              <Box sx={{ fontSize: 'var(--fs-base)', color: 'var(--text-secondary)' }}>
+                保存至{currentFolder ? ` ${currentFolder}` : ''}
+              </Box>
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                {currentFolder ? (
+                  <Box
+                    component="button"
+                    type="button"
+                    onClick={() => setCurrentFolder(null)}
+                    title="返回"
+                    sx={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      p: 0,
+                      border: 'none',
+                      background: 'transparent',
+                      color: 'var(--text-secondary)',
+                      cursor: 'pointer',
+                      '&:hover': { color: 'var(--text-primary)' },
+                    }}
+                  >
+                    <ArrowLeft size={16} />
+                  </Box>
+                ) : null}
+                <Box
+                  component="button"
+                  type="button"
+                  onClick={openNewCollection}
+                  title="新建集合"
+                  sx={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    p: 0,
+                    border: 'none',
+                    background: 'transparent',
+                    color: 'var(--text-secondary)',
+                    cursor: 'pointer',
+                    '&:hover': { color: 'var(--accent)' },
+                  }}
+                >
+                  <FolderPlus size={16} />
+                </Box>
+              </Box>
+            </Box>
+
+            <Box
+              sx={{
+                boxSizing: 'border-box',
+                display: 'flex',
+                flex: '1 1 0%',
+                flexDirection: 'column',
+                minHeight: 280,
+                border: '1px solid #464648',
+                borderRadius: '4px',
+                overflow: 'hidden',
+                backgroundColor: '#242426',
+              }}
+            >
+              {folders.length === 0
+                ? emptyState('没有任何集合', true)
+                : currentFolder
+                  ? folderApis.length === 0
+                    ? emptyState('这里空空如也')
+                    : (
+                      <Scrollbar
+                        scrollX={false}
+                        defer={false}
+                        sx={{ flex: '1 1 0%', minHeight: 0, height: '100%' }}
+                      >
+                        {folderApis.map((apiItem) => (
+                          <Box
+                            key={apiItem.id}
+                            sx={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '10px',
+                              px: '12px',
+                              py: '10px',
+                              color: 'var(--text-primary)',
+                              fontSize: 'var(--fs-base)',
+                              borderBottom: '1px solid #3a3a3c',
+                            }}
+                          >
+                            <Box
+                              component="span"
+                              sx={{
+                                flexShrink: 0,
+                                minWidth: 44,
+                                color: 'var(--accent)',
+                                fontFamily: 'var(--font-mono)',
+                                fontSize: 'var(--fs-sm)',
+                              }}
+                            >
+                              {apiItem.method}
+                            </Box>
+                            <Box
+                              component="span"
+                              sx={{
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {apiItem.name}
+                            </Box>
+                          </Box>
+                        ))}
+                      </Scrollbar>
+                      )
+                  : (
+                    <Scrollbar
+                      scrollX={false}
+                      defer={false}
+                      sx={{ flex: '1 1 0%', minHeight: 0, height: '100%' }}
+                    >
+                      {folders.map((folder) => {
+                        const count = folderCounts.get(folder) || 0;
+                        return (
+                          <ButtonBase
+                            key={folder}
+                            onClick={() => setCurrentFolder(folder)}
+                            sx={{
+                              display: 'flex',
+                              width: '100%',
+                              alignItems: 'center',
+                              gap: '10px',
+                              px: '12px',
+                              py: '10px',
+                              justifyContent: 'flex-start',
+                              color: 'var(--text-primary)',
+                              fontSize: 'var(--fs-base)',
+                              fontFamily: 'var(--font-sans)',
+                              borderRadius: 0,
+                              borderBottom: '1px solid #3a3a3c',
+                              '&:hover': { backgroundColor: 'var(--bg-hover)' },
+                            }}
+                          >
+                            <Folder size={16} color="var(--text-secondary)" />
+                            <Box component="span">
+                              {folder} ({count})
+                            </Box>
+                          </ButtonBase>
+                        );
+                      })}
+                    </Scrollbar>
+                    )}
+            </Box>
+          </Box>
+        </Box>
+      </AskableModal>
+
+      <AskableModal
+        open={newCollectionOpen}
+        onOpenChange={(o) => !o && setNewCollectionOpen(false)}
+        title="新建集合"
+        width={420}
+        showClose={false}
+        inset={false}
+        bodySx={{ px: '18px', pb: '4px', pt: 0 }}
+        footerRight={
+          <>
+            <AskableModalActionButton onClick={() => setNewCollectionOpen(false)}>取消</AskableModalActionButton>
+            <AskableModalActionButton onClick={() => void handleCreateCollection()} disabled={!canCreate}>
+              {creating ? '创建中…' : '完成'}
+            </AskableModalActionButton>
+          </>
+        }
+      >
+        <Box>
+          <Box component="label" sx={saveApiLabelSx}>
+            名称
+            <Box component="span" sx={{ color: '#ef4444', ml: '2px' }}>
+              *
+            </Box>
+          </Box>
+          <TextInput
+            autoFocus
+            value={newCollectionName}
+            onChange={(e) => setNewCollectionName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && canCreate) void handleCreateCollection();
+            }}
+            sx={saveApiInputSx}
+          />
+        </Box>
+      </AskableModal>
+    </>
+  );
+};
+
+/** Official「保存文件」for Protobuf 规范文件 — requires a 规范文件夹. */
+export const SaveProtoModal: React.FC = () => {
+  const payload = useAppStore((s) => s.saveProtoModal);
+  const close = useAppStore((s) => s.closeSaveProtoModal);
+  const closeTab = useAppStore((s) => s.closeTab);
+  const showToast = useAppStore((s) => s.showToast);
+  const folders = useWorkspaceStore((s) => s.specFolders);
+  const specs = useWorkspaceStore((s) => s.specs);
+  const refreshSpecFolders = useWorkspaceStore((s) => s.refreshSpecFolders);
+  const refreshSpecs = useWorkspaceStore((s) => s.refreshSpecs);
+  const createSpecFolder = useWorkspaceStore((s) => s.createSpecFolder);
+  const saveSpec = useWorkspaceStore((s) => s.saveSpec);
+
+  const [name, setName] = useState('');
+  const [currentFolder, setCurrentFolder] = useState<string | null>(null);
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [creating, setCreating] = useState(false);
+
+  useEffect(() => {
+    if (!payload) return;
+    setName(payload.defaultName || '未命名.proto');
+    setCurrentFolder(payload.initialFolder?.trim() || null);
+    setNewFolderOpen(false);
+    setNewFolderName('');
+    setSaving(false);
+    void Promise.all([refreshSpecFolders(), refreshSpecs()]);
+  }, [payload, refreshSpecFolders, refreshSpecs]);
+
+  const folderCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const file of specs) {
+      const key = (file.folder || '').trim();
+      if (!key) continue;
+      map.set(key, (map.get(key) || 0) + 1);
+    }
+    return map;
+  }, [specs]);
+
+  const folderFiles = useMemo(() => {
+    if (!currentFolder) return [];
+    return specs.filter((f) => (f.folder || '').trim() === currentFolder);
+  }, [specs, currentFolder]);
+
+  const canSave = name.trim().length > 0 && !saving;
+  const canCreate = newFolderName.trim().length > 0 && !creating;
+
+  const ensureProtoExt = (raw: string) => {
+    const trimmed = raw.trim() || '未命名.proto';
+    return trimmed.toLowerCase().endsWith('.proto') ? trimmed : `${trimmed}.proto`;
+  };
+
+  const handleSave = async () => {
+    if (!payload || !canSave) return;
+    if (!currentFolder) {
+      showToast('请选择一个规范文件夹', { variant: 'error' });
+      return;
+    }
+    setSaving(true);
+    try {
+      const trimmedName = ensureProtoExt(name);
+      const tab = useAppStore
+        .getState()
+        .tabs.find((t) => t.id === payload.protoTabId && t.kind === 'proto');
+      const savedId = tab && 'savedFileId' in tab && tab.savedFileId
+        ? tab.savedFileId
+        : `spec_${Date.now()}`;
+      await saveSpec({
+        id: savedId,
+        folder: currentFolder,
+        name: trimmedName,
+        content: tab && 'content' in tab ? tab.content : '',
+      });
+      useAppStore.getState().updateProtoTab(payload.protoTabId, {
+        title: trimmedName,
+        folder: currentFolder,
+        savedFileId: savedId,
+        savedContent: tab && 'content' in tab ? tab.content : '',
+        dirty: false,
+      });
+      const shouldClose = Boolean(payload.closeTabAfter);
+      const tabId = payload.protoTabId;
+      close();
+      if (shouldClose) {
+        closeTab(tabId, { force: true });
+      }
+    } catch (err) {
+      showToast(String((err as Error)?.message || err || '保存失败'), { variant: 'error' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDiscard = () => {
+    const tabId = payload?.protoTabId;
+    const shouldClose = Boolean(payload?.closeTabAfter && tabId);
+    close();
+    if (shouldClose && tabId) {
+      closeTab(tabId, { force: true });
+    }
+  };
+
+  const handleCreateFolder = async () => {
+    if (!canCreate) return;
+    setCreating(true);
+    try {
+      await createSpecFolder(newFolderName.trim());
+      // Stay on folder list so the new row is visible; enter only on click.
+      setCurrentFolder(null);
+      setNewFolderOpen(false);
+      setNewFolderName('');
+    } catch (err) {
+      showToast(String((err as Error)?.message || err || '创建规范文件夹失败'), { variant: 'error' });
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const emptyState = (message: string, withCreate?: boolean) => (
+    <Box
+      sx={{
+        display: 'flex',
+        flex: '1 1 0%',
+        flexDirection: 'column',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: '14px',
+        minHeight: 240,
+        px: 2,
+        color: 'var(--text-disabled)',
+      }}
+    >
+      <PackageOpen size={48} strokeWidth={1.25} />
+      <Box sx={{ fontSize: 'var(--fs-lg)' }}>{message}</Box>
+      {withCreate && (
+        <ButtonBase
+          onClick={() => {
+            setNewFolderName('');
+            setNewFolderOpen(true);
+          }}
+          sx={{
+            height: 34,
+            px: '16px',
+            borderRadius: '4px',
+            border: '1px solid var(--accent)',
+            color: 'var(--accent)',
+            fontSize: 'var(--fs-base)',
+            fontFamily: 'var(--font-sans)',
+            '&:hover': { backgroundColor: 'color-mix(in srgb, var(--accent) 12%, transparent)' },
+          }}
+        >
+          新建规范文件夹
+        </ButtonBase>
+      )}
+    </Box>
+  );
+
+  return (
+    <>
+      <AskableModal
+        open={Boolean(payload)}
+        onOpenChange={(o) => !o && close()}
+        title="保存文件"
+        width={560}
+        height={560}
+        showClose={false}
+        bodySx={{
+          p: '14px 16px',
+          display: 'flex',
+          flexDirection: 'column',
+          minHeight: 0,
+        }}
+        footerLeft={
+          payload?.showDiscard ? (
+            <AskableModalActionButton onClick={handleDiscard}>不保存</AskableModalActionButton>
+          ) : null
+        }
+        footerRight={
+          <>
+            <AskableModalActionButton onClick={close}>取消</AskableModalActionButton>
+            <AskableModalActionButton onClick={() => void handleSave()} disabled={!canSave}>
+              {saving ? '保存中…' : '保存'}
+            </AskableModalActionButton>
+          </>
+        }
+      >
+        <Box
+          sx={{
+            display: 'flex',
+            flex: '1 1 0%',
+            flexDirection: 'column',
+            gap: '16px',
+            minHeight: 0,
+          }}
+        >
+          <Box sx={{ flexShrink: 0 }}>
+            <Box component="label" sx={saveApiLabelSx}>
+              名称
+              <Box component="span" sx={{ color: '#ef4444', ml: '2px' }}>
+                *
+              </Box>
+            </Box>
+            <TextInput
+              autoFocus
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              onFocus={(e) => e.currentTarget.select()}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && canSave) void handleSave();
+              }}
+              sx={saveApiInputSx}
+            />
+          </Box>
+
+          <Box
+            sx={{
+              display: 'flex',
+              flex: '1 1 0%',
+              flexDirection: 'column',
+              minHeight: 0,
+            }}
+          >
+            <Box
+              sx={{
+                display: 'flex',
+                flexShrink: 0,
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                mb: '8px',
+                minHeight: 20,
+              }}
+            >
+              <Box sx={{ fontSize: 'var(--fs-base)', color: 'var(--text-secondary)' }}>
+                保存至{currentFolder ? ` ${currentFolder}` : ''}
+              </Box>
+              <Box sx={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                {currentFolder ? (
+                  <Box
+                    component="button"
+                    type="button"
+                    onClick={() => setCurrentFolder(null)}
+                    title="返回"
+                    sx={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      p: 0,
+                      border: 'none',
+                      background: 'transparent',
+                      color: 'var(--text-secondary)',
+                      cursor: 'pointer',
+                      '&:hover': { color: 'var(--text-primary)' },
+                    }}
+                  >
+                    <ArrowLeft size={16} />
+                  </Box>
+                ) : null}
+                <Box
+                  component="button"
+                  type="button"
+                  onClick={() => {
+                    setNewFolderName('');
+                    setNewFolderOpen(true);
+                  }}
+                  title="新建规范文件夹"
+                  sx={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    p: 0,
+                    border: 'none',
+                    background: 'transparent',
+                    color: 'var(--text-secondary)',
+                    cursor: 'pointer',
+                    '&:hover': { color: 'var(--accent)' },
+                  }}
+                >
+                  <FolderPlus size={16} />
+                </Box>
+              </Box>
+            </Box>
+
+            <Box
+              sx={{
+                boxSizing: 'border-box',
+                display: 'flex',
+                flex: '1 1 0%',
+                flexDirection: 'column',
+                minHeight: 280,
+                border: '1px solid #464648',
+                borderRadius: '4px',
+                overflow: 'hidden',
+                backgroundColor: '#242426',
+              }}
+            >
+              {folders.length === 0
+                ? emptyState('没有任何规范文件', true)
+                : currentFolder
+                  ? folderFiles.length === 0
+                    ? emptyState('这里空空如也')
+                    : (
+                      <Scrollbar
+                        scrollX={false}
+                        defer={false}
+                        sx={{ flex: '1 1 0%', minHeight: 0, height: '100%' }}
+                      >
+                        {folderFiles.map((file) => (
+                          <Box
+                            key={file.id}
+                            sx={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: '10px',
+                              px: '12px',
+                              py: '10px',
+                              color: 'var(--text-primary)',
+                              fontSize: 'var(--fs-base)',
+                              borderBottom: '1px solid #3a3a3c',
+                            }}
+                          >
+                            <Box
+                              component="span"
+                              sx={{
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                whiteSpace: 'nowrap',
+                              }}
+                            >
+                              {file.name}
+                            </Box>
+                          </Box>
+                        ))}
+                      </Scrollbar>
+                      )
+                  : (
+                    <Scrollbar
+                      scrollX={false}
+                      defer={false}
+                      sx={{ flex: '1 1 0%', minHeight: 0, height: '100%' }}
+                    >
+                      {folders.map((folder) => {
+                        const count = folderCounts.get(folder) || 0;
+                        return (
+                          <ButtonBase
+                            key={folder}
+                            onClick={() => setCurrentFolder(folder)}
+                            sx={{
+                              display: 'flex',
+                              width: '100%',
+                              alignItems: 'center',
+                              gap: '10px',
+                              px: '12px',
+                              py: '10px',
+                              justifyContent: 'flex-start',
+                              color: 'var(--text-primary)',
+                              fontSize: 'var(--fs-base)',
+                              fontFamily: 'var(--font-sans)',
+                              borderRadius: 0,
+                              borderBottom: '1px solid #3a3a3c',
+                              '&:hover': { backgroundColor: 'var(--bg-hover)' },
+                            }}
+                          >
+                            <Folder size={16} color="var(--text-secondary)" />
+                            <Box component="span">
+                              {folder} ({count})
+                            </Box>
+                          </ButtonBase>
+                        );
+                      })}
+                    </Scrollbar>
+                    )}
+            </Box>
+          </Box>
+        </Box>
+      </AskableModal>
+
+      <AskableModal
+        open={newFolderOpen}
+        onOpenChange={(o) => !o && setNewFolderOpen(false)}
+        title="新建规范文件夹"
+        width={420}
+        showClose={false}
+        inset={false}
+        bodySx={{ px: '18px', pb: '4px', pt: 0 }}
+        footerRight={
+          <>
+            <AskableModalActionButton onClick={() => setNewFolderOpen(false)}>取消</AskableModalActionButton>
+            <AskableModalActionButton onClick={() => void handleCreateFolder()} disabled={!canCreate}>
+              {creating ? '创建中…' : '完成'}
+            </AskableModalActionButton>
+          </>
+        }
+      >
+        <Box>
+          <Box component="label" sx={saveApiLabelSx}>
+            名称
+            <Box component="span" sx={{ color: '#ef4444', ml: '2px' }}>
+              *
+            </Box>
+          </Box>
+          <TextInput
+            autoFocus
+            value={newFolderName}
+            onChange={(e) => setNewFolderName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && canCreate) void handleCreateFolder();
+            }}
+            sx={saveApiInputSx}
+          />
+        </Box>
+      </AskableModal>
+    </>
+  );
+};
+
+/** Dirty collection tab close confirm — 不保存 / 取消 / 保存. */
+export const CollectionUnsavedCloseModal: React.FC = () => {
+  const tabId = useAppStore((s) => s.collectionUnsavedCloseId);
+  const closePrompt = useAppStore((s) => s.closeCollectionUnsavedClose);
+  const closeTab = useAppStore((s) => s.closeTab);
+  const saveCollectionTab = useAppStore((s) => s.saveCollectionTab);
+  const tab = useAppStore((s) =>
+    tabId ? s.tabs.find((t) => t.id === tabId && t.kind === 'collection') : null
+  );
+  const [saving, setSaving] = useState(false);
+
+  if (!tabId) return null;
+
+  const handleDiscard = () => {
+    closePrompt();
+    closeTab(tabId, { force: true });
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      await saveCollectionTab(tabId);
+      closePrompt();
+      closeTab(tabId, { force: true });
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
-    <Dialog open={Boolean(item)} onOpenChange={(o) => !o && setItem(null)}>
-      <DialogContent sx={{ width: '420px' }}>
-        <DialogHeader>
-          <Box sx={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <MessageSquarePlus size={ICON_SM} style={{ color: 'var(--accent)' }} />
-            <DialogTitle>添加请求备注</DialogTitle>
-          </Box>
-        </DialogHeader>
-        <Box sx={{ display: 'flex', flexDirection: 'column', gap: '0.75rem', p: '1rem' }}>
-          <TextArea
+    <AskableModal
+      open={Boolean(tabId)}
+      onOpenChange={(o) => !o && closePrompt()}
+      title="保存集合"
+      width={420}
+      showClose={false}
+      bodySx={{ p: '16px', fontSize: 'var(--fs-base)', color: 'var(--text-secondary)' }}
+      footerLeft={<AskableModalActionButton onClick={handleDiscard}>不保存</AskableModalActionButton>}
+      footerRight={
+        <>
+          <AskableModalActionButton onClick={closePrompt}>取消</AskableModalActionButton>
+          <AskableModalActionButton onClick={() => void handleSave()} disabled={saving}>
+            {saving ? '保存中…' : '保存'}
+          </AskableModalActionButton>
+        </>
+      }
+    >
+      <Box>
+        集合「{tab && 'title' in tab ? tab.title : ''}」有未保存的更改，是否保存后再关闭？
+      </Box>
+    </AskableModal>
+  );
+};
+
+/** Dirty environment tab close confirm — 不保存 / 取消 / 保存. */
+export const EnvUnsavedCloseModal: React.FC = () => {
+  const tabId = useAppStore((s) => s.envUnsavedCloseId);
+  const closePrompt = useAppStore((s) => s.closeEnvUnsavedClose);
+  const closeTab = useAppStore((s) => s.closeTab);
+  const saveEnvTab = useAppStore((s) => s.saveEnvTab);
+  const [saving, setSaving] = useState(false);
+
+  if (!tabId) return null;
+
+  const handleDiscard = () => {
+    closePrompt();
+    closeTab(tabId, { force: true });
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      await saveEnvTab(tabId);
+      closePrompt();
+      closeTab(tabId, { force: true });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <AskableModal
+      open={Boolean(tabId)}
+      onOpenChange={(o) => !o && closePrompt()}
+      title="保存修改"
+      width={420}
+      inset={false}
+      showClose={false}
+      bodySx={{
+        px: '20px',
+        pt: '6px',
+        pb: '14px',
+        textAlign: 'center',
+        fontSize: 'var(--fs-base)',
+        color: 'var(--text-primary)',
+      }}
+      footerLeft={<AskableModalActionButton onClick={handleDiscard}>不保存</AskableModalActionButton>}
+      footerRight={
+        <>
+          <AskableModalActionButton onClick={closePrompt}>取消</AskableModalActionButton>
+          <AskableModalActionButton onClick={() => void handleSave()} disabled={saving}>
+            {saving ? '保存中…' : '保存'}
+          </AskableModalActionButton>
+        </>
+      }
+    >
+      <Box>是否保存修改？如果不保存所有修改都会丢失！</Box>
+    </AskableModal>
+  );
+};
+
+/** Official「重发选项」field chrome — matches Reqable form controls. */
+const replayLabelSx = {
+  mb: '6px',
+  fontSize: 'var(--fs-base)',
+  fontWeight: 400,
+  lineHeight: 1.3,
+  color: 'var(--text-secondary)',
+} as const;
+
+const replayControlSx = {
+  boxSizing: 'border-box',
+  height: '34px',
+  width: '100%',
+  borderRadius: '5px',
+  border: '1px solid #464648 !important',
+  backgroundColor: '#242426',
+  px: '12px',
+  fontSize: 'var(--fs-lg)',
+  fontFamily: 'var(--font-sans)',
+  color: 'var(--text-primary)',
+  outline: 'none',
+  '&:hover': { borderColor: '#5a5a5c !important' },
+  '&:focus': { borderColor: 'var(--accent) !important' },
+} as const;
+
+/** Official「重发选项」— no help icon. */
+export const ReplayOptionsModal: React.FC = () => {
+  const modal = useAppStore((s) => s.replayOptionsModal);
+  const setModal = useAppStore((s) => s.setReplayOptionsModal);
+  const showToast = useAppStore((s) => s.showToast);
+
+  const [times, setTimes] = useState('1');
+  const [delayMs, setDelayMs] = useState('0');
+  const [intervalMs, setIntervalMs] = useState('0');
+  const [proxyMode, setProxyMode] = useState<'system' | 'debug' | 'none'>('debug');
+  const [performanceMode, setPerformanceMode] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (modal) {
+      setTimes('1');
+      setDelayMs('0');
+      setIntervalMs('0');
+      setProxyMode('debug');
+      setPerformanceMode(false);
+      setSubmitting(false);
+    }
+  }, [modal]);
+
+  const close = () => setModal(null);
+
+  const sanitizeInt = (raw: string) => raw.replace(/[^\d]/g, '');
+
+  const handleDone = async () => {
+    if (!modal || submitting) return;
+    const n = Number(times);
+    const delay = Number(delayMs);
+    const interval = Number(intervalMs);
+    if (!Number.isFinite(n) || n <= 0) {
+      showToast('请输入有效的重发次数');
+      return;
+    }
+    if (!Number.isFinite(delay) || delay < 0 || !Number.isFinite(interval) || interval < 0) {
+      showToast('请输入有效的延时 / 间隔');
+      return;
+    }
+    const ids = modal.ids;
+    setSubmitting(true);
+    close();
+    try {
+      const count = Math.floor(n);
+      await api.replayBatch(ids, proxyMode, performanceMode, count, delay, interval);
+      const total = count * ids.length;
+      showToast(total === 1 ? '已重发' : `已重发 ${total} 条`);
+    } catch (err) {
+      showToast(String((err as Error)?.message || err || '重发失败'));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <AskableModal
+      open={Boolean(modal)}
+      onOpenChange={(o) => !o && close()}
+      title="重发选项"
+      width={520}
+      showClose={false}
+      footerRight={
+        <>
+          <AskableModalActionButton onClick={close}>取消</AskableModalActionButton>
+          <AskableModalActionButton disabled={submitting} onClick={() => void handleDone()}>
+            完成
+          </AskableModalActionButton>
+        </>
+      }
+    >
+      <Box
+        sx={{
+          display: 'flex',
+          flexDirection: 'column',
+          gap: '16px',
+          px: '20px',
+          pt: '16px',
+          pb: '16px',
+        }}
+      >
+        <Box>
+          <Box sx={replayLabelSx}>次数</Box>
+          <TextInput
             autoFocus
-            value={text}
-            onChange={(e) => setText(e.target.value)}
+            value={times}
+            onChange={(e) => setTimes(sanitizeInt(e.target.value) || '0')}
+            onFocus={(e) => e.currentTarget.select()}
             onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                void handleSave();
-              }
+              if (e.key === 'Enter') void handleDone();
             }}
-            rows={4}
-            placeholder="输入备注说明，支持通过“备注”过滤条件检索..."
-            sx={{ width: '100%', borderRadius: '4px', border: '1px solid var(--border-subtle)', borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-input)', p: '0.625rem', fontSize: 'var(--fs-base)', color: 'var(--text-primary)' }}
+            sx={replayControlSx}
           />
-          <Box sx={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}>
-            <Button variant="secondary" onClick={() => setItem(null)}>
-              取消
-            </Button>
-            <Button onClick={() => void handleSave()}>保存</Button>
+        </Box>
+        <Box>
+          <Box sx={replayLabelSx}>延时 (ms)</Box>
+          <TextInput
+            value={delayMs}
+            onChange={(e) => setDelayMs(sanitizeInt(e.target.value) || '0')}
+            onFocus={(e) => e.currentTarget.select()}
+            sx={replayControlSx}
+          />
+        </Box>
+        <Box>
+          <Box sx={replayLabelSx}>间隔 (ms)</Box>
+          <TextInput
+            value={intervalMs}
+            onChange={(e) => setIntervalMs(sanitizeInt(e.target.value) || '0')}
+            onFocus={(e) => e.currentTarget.select()}
+            sx={replayControlSx}
+          />
+        </Box>
+        <Box>
+          <Box sx={replayLabelSx}>代理</Box>
+          <Select
+            value={proxyMode}
+            onValueChange={(v) => setProxyMode(v as 'system' | 'debug' | 'none')}
+          >
+            <SelectTrigger
+              solidCaret
+              sx={{
+                ...replayControlSx,
+                height: '34px',
+                px: '12px',
+                boxShadow: 'none',
+                '&:hover': { borderColor: '#5a5a5c !important' },
+                '&.Mui-focused': { borderColor: 'var(--accent) !important' },
+                '& .MuiSelect-icon': { color: 'var(--text-secondary)' },
+              }}
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent
+              sx={{
+                border: '1px solid #48484a',
+                backgroundColor: '#2f2f31',
+                '& .MuiMenuItem-root': {
+                  minHeight: 32,
+                  fontSize: 'var(--fs-lg)',
+                  color: 'var(--text-primary)',
+                },
+                '& .MuiMenuItem-root.Mui-selected': {
+                  backgroundColor: '#3a3a3c',
+                  color: 'var(--accent)',
+                },
+                '& .MuiMenuItem-root:hover': {
+                  backgroundColor: '#3a3a3c',
+                },
+              }}
+            >
+              <SelectItem value="system">跟随系统</SelectItem>
+              <SelectItem value="debug">跟随调试</SelectItem>
+              <SelectItem value="none">不使用</SelectItem>
+            </SelectContent>
+          </Select>
+        </Box>
+        <Box
+          component="label"
+          sx={{
+            display: 'flex',
+            cursor: 'pointer',
+            alignItems: 'flex-start',
+            gap: '8px',
+            mt: '2px',
+            ml: '-5px',
+            userSelect: 'none',
+          }}
+        >
+          <Checkbox
+            checked={performanceMode}
+            onCheckedChange={(v) => setPerformanceMode(Boolean(v))}
+            aria-label="性能模式"
+          />
+          <Box
+            component="span"
+            sx={{
+              pt: '4px',
+              fontSize: 'var(--fs-base)',
+              lineHeight: 1.45,
+              color: 'var(--text-secondary)',
+            }}
+          >
+            性能模式，使用连接池来复用空闲连接。
           </Box>
         </Box>
-      </DialogContent>
-    </Dialog>
+      </Box>
+    </AskableModal>
   );
 };
 
@@ -1753,10 +3128,10 @@ export const QUICKBAR_ITEMS_CATALOG: QuickbarItemDef[] = [
   { id: 'command', label: '命令面板', renderIcon: (size = ICON_LG) => <AskableGlyph code={GLYPH.COMMAND_KEY} size={size} /> },
   { id: 'mcp', label: 'MCP', renderIcon: (size = ICON_LG) => <AskableGlyph code={GLYPH.MCP_LINK} size={size} /> },
   { id: 'script', label: '脚本', renderIcon: (size = ICON_LG) => <FileCode2 size={size} /> },
-  { id: 'breakpoint', label: '断点', renderIcon: (size = ICON_LG) => <Bug size={size} /> },
+  { id: 'breakpoint', label: '断点', renderIcon: (size = ICON_LG) => <BreakpointStatusIcon size={size} /> },
   { id: 'rewrite', label: '重写', renderIcon: (size = ICON_LG) => <AskableGlyph code={GLYPH.REWRITE_MAGIC} size={size} /> },
-  { id: 'gateway', label: '网关', renderIcon: (size = ICON_LG) => <ShieldCheck size={size} /> },
-  { id: 'mirror', label: '镜像', renderIcon: (size = ICON_LG) => <Columns2 size={size} /> },
+  { id: 'gateway', label: '网关', renderIcon: (size = ICON_LG) => <GatewayStatusIcon size={size} /> },
+  { id: 'mirror', label: '镜像', renderIcon: (size = ICON_LG) => <MirrorStatusIcon size={size} /> },
   { id: 'ssl', label: 'SSL代理', renderIcon: (size = ICON_LG) => <LockOpen size={size} /> },
   { id: 'terminal', label: '代理终端', renderIcon: (size = ICON_LG) => <Terminal size={size} /> },
   { id: 'qrcode', label: '设备二维码', renderIcon: (size = ICON_LG) => <QrCode size={size} /> },
@@ -1934,13 +3309,12 @@ const COMMUNITY_ITEMS: {
   copyText?: string;
   icon: React.ReactNode;
 }[] = [
-  { id: 'site', label: '网站', url: 'https://reqable.com', icon: <Globe size={ICON_LG} /> },
-  { id: 'docs', label: '文档', url: 'https://reqable.com/docs', icon: <BookOpen size={ICON_LG} /> },
-  { id: 'github', label: 'GitHub', url: 'https://github.com/reqable/reqable-app', icon: <Github size={ICON_LG} /> },
+  { id: 'site', label: '网站', url: 'https://askable.com', icon: <Globe size={ICON_LG} /> },
+  { id: 'github', label: 'GitHub', url: 'https://github.com/askable/askable', icon: <Github size={ICON_LG} /> },
   { id: 'wechat', label: '微信公众号', copyText: 'Askable', icon: <MessageCircle size={ICON_LG} /> },
   { id: 'juejin', label: '掘金', url: 'https://juejin.cn', icon: <FileCode2 size={ICON_LG} /> },
-  { id: 'appstore', label: 'App Store', url: 'https://apps.apple.com/app/reqable/id6444620030', icon: <Smartphone size={ICON_LG} /> },
-  { id: 'playstore', label: 'Play Store', url: 'https://play.google.com/store/apps/details?id=com.reqable.android', icon: <Play size={ICON_LG} /> },
+  { id: 'appstore', label: 'App Store', url: 'https://apps.apple.com/app/askable', icon: <Smartphone size={ICON_LG} /> },
+  { id: 'playstore', label: 'Play Store', url: 'https://play.google.com/store/apps/details?id=com.askable.android', icon: <Play size={ICON_LG} /> },
 ];
 
 export const CommunityModal: React.FC = () => {
@@ -1984,15 +3358,68 @@ export const CommunityModal: React.FC = () => {
   );
 };
 
-const WORKBENCH_SHORTCUTS = [
-  { keys: '⇧⌘P', desc: '打开命令面板' },
-  { keys: '⌘F', desc: '展开 / 聚焦搜索栏' },
-  { keys: 'F12', desc: '切换系统代理' },
-  { keys: '⇧⌘[', desc: '折叠 / 展开工作台侧边栏' },
-  { keys: '⇧⌘\\', desc: '进入 / 退出禅模式' },
-  { keys: '⇧⌘]', desc: '切换垂直 / 水平布局' },
-  { keys: '⇧⌘C', desc: '复制选中请求的 cURL' },
-  { keys: '⌘K', desc: '清空工作台抓包列表' },
+const SHORTCUT_GROUPS: Array<{
+  title: string;
+  items: Array<{ keys: string; desc: string }>;
+}> = [
+  {
+    title: '通用与文件',
+    items: [
+      { keys: '⇧⌘P', desc: '打开命令面板' },
+      { keys: '⌘,', desc: '打开设置 / 首选项' },
+      { keys: '⌥T', desc: '打开代理终端' },
+      { keys: '⌘T', desc: '新建 HTTP 请求' },
+      { keys: '⌘O', desc: '打开文件' },
+      { keys: '⇧⌘O', desc: '打开最近' },
+      { keys: '⌘S', desc: '保存当前编辑页（接口 / 集合 / 环境 / Proto）' },
+      { keys: '⌘W', desc: '关闭当前 Tab' },
+      { keys: '⇧⌘W', desc: '关闭全部 Tab' },
+    ],
+  },
+  {
+    title: '视图与布局',
+    items: [
+      { keys: 'F1', desc: '工作台' },
+      { keys: 'F2', desc: '集合' },
+      { keys: 'F3', desc: '环境变量' },
+      { keys: 'F4', desc: '历史' },
+      { keys: 'F5', desc: '设备' },
+      { keys: 'F6', desc: '工具箱' },
+      { keys: '⇧⌘[', desc: '展开 / 折叠侧边栏' },
+      { keys: '⇧⌘]', desc: '切换垂直 / 水平布局' },
+      { keys: '⇧⌘\\', desc: '进入 / 退出禅模式' },
+      { keys: '⌘= / ⌘- / ⌘0', desc: '放大 / 缩小 / 重置缩放' },
+    ],
+  },
+  {
+    title: '调试与代理',
+    items: [
+      { keys: '⌘G', desc: '启动 / 停止调试代理' },
+      { keys: 'F12', desc: '切换系统代理' },
+      { keys: 'F9', desc: '切换极速模式' },
+      { keys: 'F10', desc: '切换无痕模式' },
+      { keys: '⌥⌘P', desc: 'SSL 代理设置' },
+      { keys: '⌘F', desc: '展开 / 聚焦搜索栏' },
+      { keys: '⌘K', desc: '清空工作台抓包列表' },
+    ],
+  },
+  {
+    title: '拦截规则',
+    items: [
+      { keys: '⇧⌘M / ⌥M / ⌥⇧M', desc: '镜像：启用 / 管理 / 添加规则' },
+      { keys: '⇧⌘G / ⌥G / ⌥⇧G', desc: '网关：启用 / 管理 / 添加规则' },
+      { keys: '⇧⌘K / ⌥K / ⌥⇧K', desc: '重写：启用 / 管理 / 添加规则' },
+      { keys: '⇧⌘B / ⌥B / ⌥⇧B', desc: '断点：启用 / 管理 / 添加规则' },
+      { keys: '⇧⌘S / ⌥P / ⌥⇧P', desc: '脚本：启用 / 管理 / 添加规则' },
+    ],
+  },
+  {
+    title: '请求操作',
+    items: [
+      { keys: '⇧⌘C', desc: '复制选中请求的 cURL' },
+      { keys: '⌘I', desc: '添加到 API 集合' },
+    ],
+  },
 ];
 
 export const KeyboardShortcutsModal: React.FC = () => {
@@ -2004,37 +3431,745 @@ export const KeyboardShortcutsModal: React.FC = () => {
       open={open}
       onOpenChange={setOpen}
       title="快捷键"
-      width={480}
-      inset={false}
-      footerLeft={
-        <ButtonBase
-          type="button"
-          onClick={() => void api.openExternalURL('https://reqable.com/docs/capture/shortcut')}
-          sx={{ display: 'inline-flex', cursor: 'pointer', alignItems: 'center', gap: '0.25rem', fontSize: 'var(--fs-base)', color: 'var(--text-secondary)', '&:hover': { color: 'var(--text-primary)' } }}
-        >
-          <ExternalLink size={ICON_SM} />
-          <Box component="span">在线文档</Box>
-        </ButtonBase>
-      }
+      width={560}
+      height={560}
+      inset={true}
+      showClose={true}
+    >
+      <Scrollbar scrollX={false} defer={false} sx={{ flex: 1, minHeight: 0, p: '14px 16px' }}>
+        <Box sx={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          {SHORTCUT_GROUPS.map((group) => (
+            <Box key={group.title}>
+              <Box
+                sx={{
+                  fontSize: 'var(--fs-sm)',
+                  fontWeight: 600,
+                  color: 'var(--accent)',
+                  mb: '8px',
+                  px: '2px',
+                }}
+              >
+                {group.title}
+              </Box>
+              <Box sx={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                {group.items.map((sc) => (
+                  <Box
+                    key={`${group.title}-${sc.keys}`}
+                    sx={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '12px',
+                      borderRadius: '5px',
+                      border: '1px solid #3a3a3d',
+                      backgroundColor: '#323234',
+                      px: '12px',
+                      py: '7px',
+                    }}
+                  >
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, fontSize: 'var(--fs-base)', color: 'var(--text-primary)' }}>
+                      <Keyboard size={ICON_SM} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
+                      <Box component="span" sx={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {sc.desc}
+                      </Box>
+                    </Box>
+                    <Box
+                      component="kbd"
+                      sx={{
+                        flexShrink: 0,
+                        fontFamily: 'var(--font-mono)',
+                        fontVariantNumeric: 'tabular-nums',
+                        borderRadius: '4px',
+                        border: '1px solid #4a4a4e',
+                        backgroundColor: '#252527',
+                        px: '8px',
+                        py: '2px',
+                        fontSize: 'var(--fs-sm)',
+                        color: '#e5e5e5',
+                      }}
+                    >
+                      {sc.keys}
+                    </Box>
+                  </Box>
+                ))}
+              </Box>
+            </Box>
+          ))}
+        </Box>
+      </Scrollbar>
+    </AskableModal>
+  );
+};
+
+/** Official「查看 → URL」modal: colored URL + 复制 / 关闭. */
+export const ViewUrlModal: React.FC = () => {
+  const modal = useAppStore((s) => s.viewModal);
+  const setViewModal = useAppStore((s) => s.setViewModal);
+  const showToast = useAppStore((s) => s.showToast);
+  const prefs = useAppStore((s) => s.prefs);
+  const open = modal?.kind === 'url';
+  const url = open ? modal.url : '';
+
+  return (
+    <AskableModal
+      open={open}
+      onOpenChange={(o) => {
+        if (!o) setViewModal(null);
+      }}
+      title="URL"
+      width={560}
+      inset
+      bodySx={{ p: '14px 16px' }}
       footerRight={
-        <AskableModalActionButton onClick={() => setOpen(false)}>关闭</AskableModalActionButton>
+        <>
+          <AskableModalActionButton
+            onClick={() => {
+              void navigator.clipboard.writeText(url);
+              showToast('已复制到剪贴板');
+            }}
+          >
+            复制
+          </AskableModalActionButton>
+          <AskableModalActionButton onClick={() => setViewModal(null)}>关闭</AskableModalActionButton>
+        </>
       }
     >
-      <Box sx={{ display: 'flex', flexDirection: 'column', gap: '0.375rem', px: '1.25rem', py: '0.5rem' }}>
-        {WORKBENCH_SHORTCUTS.map((sc) => (
-          <Box
-            key={sc.keys}
-            sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderRadius: '5px', border: '1px solid var(--border-subtle)', borderColor: '#424244', backgroundColor: '#29292b', px: '0.75rem', py: '0.5rem' }}
-          >
-            <Box sx={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: 'var(--fs-base)', color: 'var(--text-primary)' }}>
-              <Keyboard size={ICON_SM} style={{ color: 'var(--text-secondary)' }} />
-              <Box component="span">{sc.desc}</Box>
+      <Scrollbar scrollX={false} defer={false} sx={{ maxHeight: '240px' }}>
+        <ColoredURL url={url} themeMode={prefs.themeMode} />
+      </Scrollbar>
+    </AskableModal>
+  );
+};
+
+/** Official-style「二维码」in-app modal (not native window), with top-right close. */
+export const ViewQrModal: React.FC = () => {
+  const modal = useAppStore((s) => s.viewModal);
+  const setViewModal = useAppStore((s) => s.setViewModal);
+  const open = modal?.kind === 'qrcode';
+  const url = open ? modal.url : '';
+
+  return (
+    <AskableModal
+      open={open}
+      onOpenChange={(o) => {
+        if (!o) setViewModal(null);
+      }}
+      title="二维码"
+      width={560}
+      height={520}
+      inset={false}
+    >
+      {open ? <QrPanel key={url} initialUrl={url} /> : null}
+    </AskableModal>
+  );
+};
+
+/** Official「查看 → 生成代码」modal. */
+export const ViewCodegenModal: React.FC = () => {
+  const modal = useAppStore((s) => s.viewModal);
+  const setViewModal = useAppStore((s) => s.setViewModal);
+  const showToast = useAppStore((s) => s.showToast);
+  const prefs = useAppStore((s) => s.prefs);
+  const open = modal?.kind === 'codegen' || modal?.kind === 'codegen-rest';
+  const [targetId, setTargetId] = useState('python-requests');
+  const [code, setCode] = useState('');
+  const [wrap, setWrap] = useState(true);
+  const [indent, setIndent] = useState<'2' | '4' | 'tab'>('4');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [langOpen, setLangOpen] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const targetLabel = CODEGEN_TARGETS.find((t) => t.id === targetId)?.label ?? targetId;
+
+  useEffect(() => {
+    if (!open || !modal || (modal.kind !== 'codegen' && modal.kind !== 'codegen-rest')) {
+      setCode('');
+      setSettingsOpen(false);
+      setLangOpen(false);
+      return;
+    }
+    let cancelled = false;
+    setLoading(true);
+    void (async () => {
+      try {
+        if (modal.kind === 'codegen-rest') {
+          const curl = buildCurlFromParts(modal.method, modal.url, modal.headers, modal.body);
+          const raw = generateCodeFromParts(
+            {
+              method: modal.method,
+              url: modal.url,
+              headers: modal.headers,
+              body: modal.body,
+            },
+            targetId,
+            curl
+          );
+          if (cancelled) return;
+          setCode(applyIndent(raw, indent));
+          return;
+        }
+        const detail = (await api.getRecordDetail(modal.recordId).catch(() => null)) as TrafficRecord | null;
+        const curl = await api.generateCURL(modal.recordId).catch(() => '');
+        if (cancelled) return;
+        const raw = detail
+          ? generateRequestCode(detail, targetId, curl)
+          : curl || `curl '${modal.url}'`;
+        setCode(applyIndent(raw, indent));
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, modal, targetId, indent]);
+
+  const copyCode = () => {
+    if (!code) return;
+    void navigator.clipboard.writeText(code);
+    showToast('已复制到剪贴板');
+  };
+
+  const downloadCode = () => {
+    if (!code) return;
+    const ext =
+      targetId.includes('python') ? 'py'
+        : targetId.includes('go') ? 'go'
+          : targetId.includes('java') || targetId.includes('kotlin') ? 'java'
+            : targetId.includes('php') ? 'php'
+              : targetId.includes('shell') || targetId.includes('c-curl') ? 'sh'
+                : 'js';
+    downloadText(code, `askable-codegen.${ext}`, 'text/plain');
+  };
+
+  return (
+    <AskableModal
+      open={open}
+      onOpenChange={(o) => {
+        if (!o) setViewModal(null);
+      }}
+      title="生成代码"
+      width={720}
+      height={520}
+      inset
+      footerRight={
+        <>
+          <AskableModalActionButton onClick={() => setViewModal(null)}>取消</AskableModalActionButton>
+          <AskableModalActionButton disabled={!code || loading} onClick={copyCode}>
+            复制
+          </AskableModalActionButton>
+        </>
+      }
+    >
+      <Box sx={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
+        <Box
+          sx={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: '8px',
+            px: '12px',
+            pt: '10px',
+            pb: '8px',
+            flexShrink: 0,
+          }}
+        >
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: '6px', position: 'relative', minWidth: 0 }}>
+            <Box component="span" sx={{ color: 'var(--text-secondary)', fontSize: 'var(--fs-base)', flexShrink: 0 }}>
+              语言
             </Box>
-            <Box component="kbd" sx={{ fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums', borderRadius: '0.25rem', backgroundColor: '#3a3a3d', px: '0.5rem', py: '0.125rem', fontSize: 'var(--fs-sm)', color: '#e5e5e5' }}>
-              {sc.keys}
-            </Box>
+            <ButtonBase
+              type="button"
+              onClick={() => {
+                setLangOpen((v) => !v);
+                setSettingsOpen(false);
+              }}
+              sx={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '4px',
+                height: 28,
+                px: '4px',
+                borderRadius: '4px',
+                color: 'var(--text-primary)',
+                fontSize: 'var(--fs-base)',
+                '&:hover': { backgroundColor: 'var(--bg-hover)' },
+              }}
+            >
+              <Box component="span" sx={{ whiteSpace: 'nowrap' }}>{targetLabel}</Box>
+              <ChevronDown size={14} strokeWidth={1.75} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
+            </ButtonBase>
+            {langOpen && (
+              <Box
+                sx={{
+                  position: 'absolute',
+                  top: '32px',
+                  left: 0,
+                  zIndex: 30,
+                  width: '220px',
+                  maxHeight: '280px',
+                  overflowY: 'auto',
+                  borderRadius: '6px',
+                  border: '1px solid #48484a',
+                  backgroundColor: '#363636',
+                  boxShadow: '0 12px 28px rgba(0,0,0,0.45)',
+                  py: '4px',
+                }}
+              >
+                {CODEGEN_TARGETS.map((t) => (
+                  <ButtonBase
+                    key={t.id}
+                    type="button"
+                    onClick={() => {
+                      setTargetId(t.id);
+                      setLangOpen(false);
+                    }}
+                    sx={{
+                      display: 'flex',
+                      width: '100%',
+                      height: '30px',
+                      justifyContent: 'flex-start',
+                      px: '12px',
+                      fontSize: 'var(--fs-base)',
+                      color: targetId === t.id ? 'var(--accent)' : 'var(--text-primary)',
+                      '&:hover': { backgroundColor: 'var(--bg-hover)' },
+                    }}
+                  >
+                    {t.label}
+                  </ButtonBase>
+                ))}
+              </Box>
+            )}
           </Box>
-        ))}
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: '2px', position: 'relative' }}>
+            <ButtonBase
+              type="button"
+              title="缩进设置"
+              onClick={() => {
+                setSettingsOpen((v) => !v);
+                setLangOpen(false);
+              }}
+              sx={{
+                height: 28,
+                width: 28,
+                borderRadius: '4px',
+                color: settingsOpen ? 'var(--accent)' : 'var(--text-secondary)',
+                '&:hover': { backgroundColor: 'var(--bg-hover)', color: 'var(--text-primary)' },
+              }}
+            >
+              <Settings size={ICON_SM} />
+            </ButtonBase>
+            <ButtonBase
+              type="button"
+              title="自动换行"
+              onClick={() => setWrap((v) => !v)}
+              sx={{
+                height: 28,
+                width: 28,
+                borderRadius: '4px',
+                color: wrap ? 'var(--accent)' : 'var(--text-secondary)',
+                '&:hover': { backgroundColor: 'var(--bg-hover)', color: 'var(--text-primary)' },
+              }}
+            >
+              <ScriptWrapIcon size={ICON_SM} />
+            </ButtonBase>
+            <ButtonBase
+              type="button"
+              title="复制"
+              onClick={copyCode}
+              sx={{
+                height: 28,
+                width: 28,
+                borderRadius: '4px',
+                color: 'var(--text-secondary)',
+                '&:hover': { backgroundColor: 'var(--bg-hover)', color: 'var(--text-primary)' },
+              }}
+            >
+              <Copy size={ICON_SM} />
+            </ButtonBase>
+            <ButtonBase
+              type="button"
+              title="下载"
+              onClick={downloadCode}
+              sx={{
+                height: 28,
+                width: 28,
+                borderRadius: '4px',
+                color: 'var(--text-secondary)',
+                '&:hover': { backgroundColor: 'var(--bg-hover)', color: 'var(--text-primary)' },
+              }}
+            >
+              <Download size={ICON_SM} />
+            </ButtonBase>
+            {settingsOpen && (
+              <Box
+                sx={{
+                  position: 'absolute',
+                  top: '34px',
+                  right: 0,
+                  zIndex: 20,
+                  width: '148px',
+                  borderRadius: '6px',
+                  border: '1px solid #48484a',
+                  backgroundColor: '#363636',
+                  boxShadow: '0 12px 28px rgba(0,0,0,0.45)',
+                  py: '4px',
+                }}
+              >
+                {([
+                  ['2', '2 空格'],
+                  ['4', '4 空格'],
+                  ['tab', 'Tab'],
+                ] as const).map(([id, label]) => (
+                  <ButtonBase
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      setIndent(id);
+                      setSettingsOpen(false);
+                    }}
+                    sx={{
+                      display: 'flex',
+                      width: '100%',
+                      height: '30px',
+                      justifyContent: 'flex-start',
+                      px: '12px',
+                      fontSize: 'var(--fs-base)',
+                      color: indent === id ? 'var(--accent)' : 'var(--text-primary)',
+                      '&:hover': { backgroundColor: 'var(--bg-hover)' },
+                    }}
+                  >
+                    {label}
+                  </ButtonBase>
+                ))}
+              </Box>
+            )}
+          </Box>
+        </Box>
+        <Box sx={{ flex: 1, minHeight: 0, mx: '12px', mb: '12px', borderRadius: '6px', border: '1px solid #424244', overflow: 'hidden', backgroundColor: '#2B2B2B' }}>
+          {loading ? (
+            <Box sx={{ p: '12px', color: 'var(--text-secondary)', fontSize: 'var(--fs-base)' }}>生成中…</Box>
+          ) : (
+            <CodeViewer
+              value={code}
+              language={codegenLanguage(targetId)}
+              readOnly
+              wrap={wrap}
+              themeMode={prefs.themeMode}
+            />
+          )}
+        </Box>
+      </Box>
+    </AskableModal>
+  );
+};
+
+const AUTO_HL_TABS: { id: AutoHighlightColorId; label: string }[] = [
+  { id: 'red', label: '红色' },
+  { id: 'yellow', label: '黄色' },
+  { id: 'green', label: '绿色' },
+  { id: 'blue', label: '蓝色' },
+  { id: 'cyan', label: '青色' },
+  { id: 'strike', label: '划线' },
+];
+
+const AUTO_HL_METHOD_OPTS = [
+  'GET',
+  'POST',
+  'PUT',
+  'PATCH',
+  'DELETE',
+  'HEAD',
+  'OPTIONS',
+  'CONNECT',
+  'TRACE',
+];
+const AUTO_HL_STATUS_OPTS = ['1xx', '2xx', '3xx', '4xx', '5xx'];
+const AUTO_HL_TYPE_OPTS = ['JSON', 'HTML', 'XML', 'YAML', 'JS', 'CSS', '文本', '图片', '音频', '视频'];
+const AUTO_HL_INTERCEPTOR_OPTS = ['镜像', '网关', '重写', '断点', '脚本'];
+
+/** Official multi-value picker: click field → dropdown checklist. */
+const AutoHighlightValueField: React.FC<{
+  label: string;
+  values: string[];
+  options: string[];
+  onChange: (next: string[]) => void;
+}> = ({ label, values, options, onChange }) => {
+  const [open, setOpen] = useState(false);
+  const rootRef = React.useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDoc = (e: MouseEvent) => {
+      if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener('mousedown', onDoc);
+    return () => document.removeEventListener('mousedown', onDoc);
+  }, [open]);
+
+  const toggle = (opt: string) => {
+    if (values.includes(opt)) onChange(values.filter((v) => v !== opt));
+    else onChange([...values, opt]);
+  };
+
+  return (
+    <Box ref={rootRef} sx={{ position: 'relative' }}>
+      <Box sx={{ mb: '6px', fontSize: 'var(--fs-base)', color: 'var(--text-secondary)' }}>{label}</Box>
+      <ButtonBase
+        onClick={() => setOpen((v) => !v)}
+        sx={{
+          boxSizing: 'border-box',
+          display: 'flex',
+          width: '100%',
+          minHeight: 36,
+          alignItems: 'center',
+          gap: '8px',
+          px: '10px',
+          py: '6px',
+          borderRadius: '4px',
+          border: open ? '1px solid var(--accent)' : '1px solid #464648',
+          backgroundColor: '#242426',
+          color: values.length ? 'var(--text-primary)' : 'var(--text-disabled)',
+          fontSize: 'var(--fs-base)',
+          fontFamily: 'var(--font-sans)',
+          textAlign: 'left',
+          '&:hover': { borderColor: open ? 'var(--accent)' : '#5a5a5c' },
+        }}
+      >
+        <Box
+          sx={{
+            display: 'flex',
+            flex: '1 1 0%',
+            minWidth: 0,
+            alignItems: 'center',
+            gap: '6px',
+            flexWrap: 'wrap',
+          }}
+        >
+          {values.length === 0 ? (
+            <Box component="span">点击添加值</Box>
+          ) : (
+            values.map((v) => (
+              <Box
+                key={v}
+                component="span"
+                sx={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  height: 22,
+                  px: '8px',
+                  borderRadius: '3px',
+                  backgroundColor: '#3a3a3c',
+                  color: 'var(--text-primary)',
+                  fontSize: 'var(--fs-sm)',
+                }}
+              >
+                {v}
+              </Box>
+            ))
+          )}
+        </Box>
+        <Box
+          component="span"
+          sx={{
+            display: 'inline-flex',
+            flexShrink: 0,
+            color: 'var(--text-secondary)',
+            opacity: 0.85,
+            transform: open ? 'rotate(180deg)' : undefined,
+            transition: 'transform 120ms',
+          }}
+        >
+          <CaretDown />
+        </Box>
+      </ButtonBase>
+      {open && (
+        <Box
+          onMouseDown={(e) => e.preventDefault()}
+          sx={{
+            position: 'absolute',
+            left: 0,
+            right: 0,
+            top: '100%',
+            zIndex: 20,
+            mt: '4px',
+            maxHeight: 260,
+            overflow: 'auto',
+            borderRadius: '6px',
+            border: '1px solid #48484a',
+            backgroundColor: '#2f2f31',
+            boxShadow: '0 12px 28px rgba(0,0,0,0.45)',
+            py: '4px',
+          }}
+        >
+          {options.map((opt) => {
+            const checked = values.includes(opt);
+            return (
+              <ButtonBase
+                key={opt}
+                onClick={() => toggle(opt)}
+                sx={{
+                  display: 'flex',
+                  width: '100%',
+                  alignItems: 'center',
+                  gap: '8px',
+                  px: '12px',
+                  py: '8px',
+                  justifyContent: 'flex-start',
+                  color: 'var(--text-primary)',
+                  fontSize: 'var(--fs-base)',
+                  fontFamily: 'var(--font-sans)',
+                  borderRadius: 0,
+                  '&:hover': { backgroundColor: 'var(--bg-hover)' },
+                }}
+              >
+                <Box
+                  component="span"
+                  sx={{
+                    display: 'inline-flex',
+                    width: 14,
+                    justifyContent: 'center',
+                    color: 'var(--accent)',
+                  }}
+                >
+                  {checked ? <CheckCircle2 size={14} strokeWidth={2.5} /> : null}
+                </Box>
+                {opt}
+              </ButtonBase>
+            );
+          })}
+        </Box>
+      )}
+    </Box>
+  );
+};
+
+/** Official「配置自动高亮」. */
+export const AutoHighlightModal: React.FC = () => {
+  const open = useAppStore((s) => s.autoHighlightOpen);
+  const setOpen = useAppStore((s) => s.setAutoHighlightOpen);
+  const cfg = useAppStore((s) => s.autoHighlight);
+  const setAutoHighlight = useAppStore((s) => s.setAutoHighlight);
+
+  const color = cfg.activeColor;
+  const rule = cfg.rules[color] || { methods: [], statusClasses: [], types: [], interceptors: [] };
+
+  const patchRule = (patch: Partial<AutoHighlightRule>) => {
+    setAutoHighlight({
+      rules: {
+        ...cfg.rules,
+        [color]: { ...rule, ...patch },
+      },
+    });
+  };
+
+  return (
+    <AskableModal
+      open={open}
+      onOpenChange={setOpen}
+      title="配置自动高亮"
+      width={680}
+      height={500}
+      showClose
+      bodySx={{ p: '0 16px 12px', display: 'flex', flexDirection: 'column', minHeight: 0 }}
+      footerLeft={
+        <Box
+          component="label"
+          sx={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: '8px',
+            cursor: 'pointer',
+            userSelect: 'none',
+            color: 'var(--text-primary)',
+            fontSize: 'var(--fs-base)',
+          }}
+        >
+          <Checkbox
+            checked={cfg.enabled}
+            onCheckedChange={(v) => setAutoHighlight({ enabled: Boolean(v) })}
+            aria-label="启用"
+          />
+          启用
+        </Box>
+      }
+      footerRight={
+        <AskableModalActionButton onClick={() => setOpen(false)}>完成</AskableModalActionButton>
+      }
+    >
+      <Box sx={{ display: 'flex', flexDirection: 'column', gap: '14px', minHeight: 0, flex: 1 }}>
+        <Box
+          sx={{
+            display: 'flex',
+            flexShrink: 0,
+            alignItems: 'stretch',
+            width: '100%',
+            borderBottom: '1px solid #424244',
+          }}
+        >
+          {AUTO_HL_TABS.map((tab) => {
+            const active = tab.id === color;
+            return (
+              <ButtonBase
+                key={tab.id}
+                onClick={() => setAutoHighlight({ activeColor: tab.id })}
+                sx={{
+                  position: 'relative',
+                  flex: '1 1 0%',
+                  height: 36,
+                  minWidth: 0,
+                  justifyContent: 'center',
+                  color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                  fontSize: 'var(--fs-base)',
+                  fontFamily: 'var(--font-sans)',
+                  borderRadius: 0,
+                  '&::after': active
+                    ? {
+                        content: '""',
+                        position: 'absolute',
+                        left: '18%',
+                        right: '18%',
+                        bottom: 0,
+                        height: 2,
+                        backgroundColor: 'var(--accent)',
+                      }
+                    : undefined,
+                  '&:hover': { color: 'var(--text-primary)' },
+                }}
+              >
+                {tab.label}
+              </ButtonBase>
+            );
+          })}
+        </Box>
+
+        <Scrollbar scrollX={false} defer={false} sx={{ flex: '1 1 0%', minHeight: 0 }}>
+          <Box sx={{ display: 'flex', flexDirection: 'column', gap: '14px', pr: '4px', pb: '8px' }}>
+            <AutoHighlightValueField
+              label="方法"
+              values={rule.methods}
+              options={AUTO_HL_METHOD_OPTS}
+              onChange={(methods) => patchRule({ methods })}
+            />
+            <AutoHighlightValueField
+              label="状态码"
+              values={rule.statusClasses}
+              options={AUTO_HL_STATUS_OPTS}
+              onChange={(statusClasses) => patchRule({ statusClasses })}
+            />
+            <AutoHighlightValueField
+              label="类型"
+              values={rule.types}
+              options={AUTO_HL_TYPE_OPTS}
+              onChange={(types) => patchRule({ types })}
+            />
+            <AutoHighlightValueField
+              label="拦截器"
+              values={rule.interceptors}
+              options={AUTO_HL_INTERCEPTOR_OPTS}
+              onChange={(interceptors) => patchRule({ interceptors })}
+            />
+          </Box>
+        </Scrollbar>
       </Box>
     </AskableModal>
   );

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/askable/askable/engine/model"
 )
@@ -58,6 +59,84 @@ func (s *Store) SaveCollections(items []model.SavedRequest) error {
 	return saveWorkspaceJSON(s, "collections.json", items)
 }
 
+// LoadCollectionFolders reads named API collection folders.
+func (s *Store) LoadCollectionFolders() ([]string, error) {
+	return loadWorkspaceJSON(s, "collection_folders.json", []string{})
+}
+
+// SaveCollectionFolders persists named API collection folders.
+func (s *Store) SaveCollectionFolders(items []string) error {
+	if items == nil {
+		items = []string{}
+	}
+	return saveWorkspaceJSON(s, "collection_folders.json", items)
+}
+
+// LoadCollectionMetas reads collection-level metadata keyed by folder name.
+func (s *Store) LoadCollectionMetas() (map[string]model.CollectionMeta, error) {
+	return loadWorkspaceJSON(s, "collection_meta.json", map[string]model.CollectionMeta{})
+}
+
+// SaveCollectionMetas persists collection-level metadata.
+func (s *Store) SaveCollectionMetas(items map[string]model.CollectionMeta) error {
+	if items == nil {
+		items = map[string]model.CollectionMeta{}
+	}
+	return saveWorkspaceJSON(s, "collection_meta.json", items)
+}
+
+// LoadSpecFolders reads named Protobuf specification folders.
+func (s *Store) LoadSpecFolders() ([]string, error) {
+	return loadWorkspaceJSON(s, "spec_folders.json", []string{})
+}
+
+// SaveSpecFolders persists named Protobuf specification folders.
+func (s *Store) SaveSpecFolders(items []string) error {
+	if items == nil {
+		items = []string{}
+	}
+	return saveWorkspaceJSON(s, "spec_folders.json", items)
+}
+
+// LoadSpecs reads saved Protobuf specification files.
+func (s *Store) LoadSpecs() ([]model.SavedSpecFile, error) {
+	return loadWorkspaceJSON(s, "specs.json", []model.SavedSpecFile{})
+}
+
+// SaveSpecs persists Protobuf specification files and mirrors them under dataDir/specs/.
+func (s *Store) SaveSpecs(items []model.SavedSpecFile) error {
+	if items == nil {
+		items = []model.SavedSpecFile{}
+	}
+	if err := saveWorkspaceJSON(s, "specs.json", items); err != nil {
+		return err
+	}
+	root := filepath.Join(s.dataDir, "specs")
+	for _, item := range items {
+		folder := strings.TrimSpace(item.Folder)
+		name := strings.TrimSpace(item.Name)
+		if folder == "" || name == "" {
+			continue
+		}
+		dir := filepath.Join(root, folder)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(item.Content), 0o644); err != nil {
+			return err
+		}
+	}
+	folders, _ := s.LoadSpecFolders()
+	for _, folder := range folders {
+		folder = strings.TrimSpace(folder)
+		if folder == "" {
+			continue
+		}
+		_ = os.MkdirAll(filepath.Join(root, folder), 0o755)
+	}
+	return nil
+}
+
 // LoadRecentFiles reads the recent session file list.
 func (s *Store) LoadRecentFiles() ([]model.RecentFile, error) {
 	return loadWorkspaceJSON(s, "recent.json", []model.RecentFile{})
@@ -71,6 +150,19 @@ func (s *Store) SaveRecentFiles(items []model.RecentFile) error {
 	return saveWorkspaceJSON(s, "recent.json", items)
 }
 
+// LoadRestHistory reads REST API history entries.
+func (s *Store) LoadRestHistory() ([]model.RestHistoryEntry, error) {
+	return loadWorkspaceJSON(s, "rest_history.json", []model.RestHistoryEntry{})
+}
+
+// SaveRestHistory persists REST API history entries.
+func (s *Store) SaveRestHistory(items []model.RestHistoryEntry) error {
+	if items == nil {
+		items = []model.RestHistoryEntry{}
+	}
+	return saveWorkspaceJSON(s, "rest_history.json", items)
+}
+
 // LoadScriptRules reads persisted Python script rules.
 func (s *Store) LoadScriptRules() ([]model.ScriptRule, error) {
 	return loadWorkspaceJSON(s, "scripts.json", []model.ScriptRule{})
@@ -82,4 +174,30 @@ func (s *Store) SaveScriptRules(items []model.ScriptRule) error {
 		items = []model.ScriptRule{}
 	}
 	return saveWorkspaceJSON(s, "scripts.json", items)
+}
+
+// StoredCookie is a serializable HTTP cookie for the REST Cookie Jar.
+type StoredCookie struct {
+	Name     string `json:"name"`
+	Value    string `json:"value"`
+	Domain   string `json:"domain"`
+	Path     string `json:"path"`
+	Expires  int64  `json:"expires,omitempty"` // unix seconds; 0 = session
+	Secure   bool   `json:"secure,omitempty"`
+	HTTPOnly bool   `json:"httpOnly,omitempty"`
+	SameSite string `json:"sameSite,omitempty"`
+	HostOnly bool   `json:"hostOnly,omitempty"`
+}
+
+// LoadCookies reads the persisted Cookie Jar.
+func (s *Store) LoadCookies() ([]StoredCookie, error) {
+	return loadWorkspaceJSON(s, "cookies.json", []StoredCookie{})
+}
+
+// SaveCookies persists the Cookie Jar.
+func (s *Store) SaveCookies(items []StoredCookie) error {
+	if items == nil {
+		items = []StoredCookie{}
+	}
+	return saveWorkspaceJSON(s, "cookies.json", items)
 }

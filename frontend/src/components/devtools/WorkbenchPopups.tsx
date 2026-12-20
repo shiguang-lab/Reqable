@@ -3,57 +3,109 @@ import Box from '@mui/material/Box';
 import { TextInput } from '../ui/input';
 import ButtonBase from '@mui/material/ButtonBase';
 import React, { useEffect, useRef, useState } from 'react';
-import { Bell, BellOff, Box as BoxIcon, Check, ChevronDown, Plus, Trash2 } from 'lucide-react';
+import { Bell, BellOff, Box as BoxIcon, Check, ChevronDown, Trash2 } from 'lucide-react';
 import { useAppStore } from '../../store/appStore';
+import { useWorkspaceStore } from '../../store/workspaceStore';
+import type { Environment } from '../../types/models';
 import { formatBytes, formatDuration, MediaIcon, MethodText, statusColor } from '../atoms/Badges';
 import { GLYPH, AskableGlyph } from '../atoms/AskableIcons';
+import { AskableModal, AskableModalActionButton, Input } from '../ui';
 import { Scrollbar } from '../ui/scrollbar';
 
 export const EnvironmentMenuButton: React.FC = () => {
-  const environments = useAppStore((s) => s.environments);
-  const activeEnvId = useAppStore((s) => s.activeEnvId);
-  const selectEnvironment = useAppStore((s) => s.selectEnvironment);
-  const addEnvironment = useAppStore((s) => s.addEnvironment);
+  const wsEnvs = useWorkspaceStore((s) => s.environments);
+  const selectWsEnvironment = useWorkspaceStore((s) => s.selectEnvironment);
+  const saveWsEnvironment = useWorkspaceStore((s) => s.saveEnvironment);
+  const openEnvironmentTab = useAppStore((s) => s.openEnvironmentTab);
+
+  const environments = wsEnvs.filter((e) => !e.isGlobal && e.id !== '__global__');
+  const activeEnv = environments.find((e) => e.selected) ?? null;
+  const activeEnvId = activeEnv?.id ?? null;
 
   const [open, setOpen] = useState(false);
-  const [creating, setCreating] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState('');
   const rootRef = useRef<HTMLDivElement>(null);
-
-  const activeEnv = environments.find((e) => e.id === activeEnvId) ?? null;
 
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setOpen(false);
-        setCreating(false);
       }
     };
     window.addEventListener('mousedown', onDown);
     return () => window.removeEventListener('mousedown', onDown);
   }, [open]);
 
-  const handleCreate = () => {
-    if (!newName.trim()) return;
-    addEnvironment(newName);
+  const handleCreateSubmit = async () => {
+    const trimmed = newName.trim();
+    if (!trimmed) return;
+    const env: Environment = {
+      id: `env_${Date.now()}`,
+      name: trimmed,
+      variables: {},
+      items: [],
+      selected: false,
+    };
+    await saveWsEnvironment(env);
+    setCreateOpen(false);
     setNewName('');
-    setCreating(false);
-    setOpen(false);
+    openEnvironmentTab(env);
+  };
+
+  const selectEnvironment = (id: string | null) => {
+    void selectWsEnvironment(id);
   };
 
   return (
     <Box ref={rootRef} sx={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
       <ButtonBase
         type="button"
-        title={activeEnv ? `环境: ${activeEnv.name}` : '环境: 无'}
+        title={activeEnv ? `环境: ${activeEnv.name}` : '不设环境'}
         onClick={() => setOpen((v) => !v)}
-        sx={[{ display: 'inline-flex', height: '1.75rem', cursor: 'pointer', alignItems: 'center', gap: '0.25rem', borderRadius: '0.25rem', px: '0.375rem', transition: 'background-color 150ms, border-color 150ms, color 150ms, fill 150ms, stroke 150ms', '&:hover': { backgroundColor: 'var(--bg-hover)' } }, activeEnv ? { color: 'var(--accent)' } : { color: 'var(--text-secondary)', '&:hover': { color: 'var(--text-primary)' } }]}
+        sx={[
+          {
+            display: 'inline-flex',
+            height: '26px',
+            cursor: 'pointer',
+            alignItems: 'center',
+            gap: '0.375rem',
+            borderRadius: '6px',
+            px: activeEnv ? '0.5rem' : '0.375rem',
+            transition: 'background-color 150ms, border-color 150ms, color 150ms',
+          },
+          activeEnv
+            ? {
+                border: '1px solid var(--accent)',
+                color: 'var(--text-primary)',
+                '&:hover': { backgroundColor: 'color-mix(in srgb, var(--accent) 10%, transparent)' },
+              }
+            : {
+                color: 'var(--text-secondary)',
+                '&:hover': { backgroundColor: 'var(--bg-hover)', color: 'var(--text-primary)' },
+              },
+        ]}
       >
         {activeEnv ? (
           <>
-            <BoxIcon size={ICON_SM} />
-            <Box component="span" sx={{ maxWidth: '84px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 'var(--fs-sm)' }}>{activeEnv.name}</Box>
+            <BoxIcon
+              size={ICON_SM}
+              style={{ color: activeEnv.color || 'var(--accent)', flexShrink: 0 }}
+            />
+            <Box
+              component="span"
+              sx={{
+                maxWidth: '96px',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+                fontSize: 'var(--fs-base)',
+                color: 'var(--text-primary)',
+              }}
+            >
+              {activeEnv.name}
+            </Box>
           </>
         ) : (
           <AskableGlyph code={GLYPH.RECORD_CUBE_SLASH} size={ICON_MD} />
@@ -61,71 +113,97 @@ export const EnvironmentMenuButton: React.FC = () => {
       </ButtonBase>
 
       {open && (
-        <Box sx={{ position: 'absolute', right: '0px', top: '2rem', zIndex: 50, width: '210px', borderRadius: '7px', border: '1px solid var(--border-subtle)', borderColor: 'var(--border-strong)', backgroundColor: '#2d2d30', p: '0.375rem', boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.5), 0 8px 10px -6px rgba(0, 0, 0, 0.5)' }}>
-          <Box sx={{ px: '0.5rem', py: '0.25rem', fontSize: 'var(--fs-sm)', fontWeight: 500, color: 'var(--text-muted)' }}>选择环境</Box>
-          <ButtonBase
-            type="button"
-            onClick={() => {
-              selectEnvironment(null);
-              setOpen(false);
-            }}
-            sx={{ display: 'flex', width: '100%', cursor: 'pointer', alignItems: 'center', justifyContent: 'space-between', borderRadius: '4px', px: '0.625rem', py: '0.375rem', textAlign: 'left', fontSize: 'var(--fs-base)', color: 'var(--text-primary)', '&:hover': { backgroundColor: 'var(--bg-hover)' } }}
-          >
-            <Box component="span">无环境</Box>
-            {!activeEnv && <Check size={ICON_SM} style={{ color: 'var(--accent)' }} />}
-          </ButtonBase>
-
-          {environments.map((env) => (
+        <Box sx={{ position: 'absolute', right: '0px', top: '2rem', zIndex: 50, minWidth: '116px', width: 'max-content', maxWidth: '220px', borderRadius: '8px', border: '1px solid var(--border-strong)', backgroundColor: '#2d2d30', py: '0.25rem', boxShadow: '0 20px 25px -5px rgba(0, 0, 0, 0.5), 0 8px 10px -6px rgba(0, 0, 0, 0.5)' }}>
+          {environments.length === 0 ? (
             <ButtonBase
-              key={env.id}
               type="button"
               onClick={() => {
-                selectEnvironment(env.id);
                 setOpen(false);
+                setNewName('');
+                setCreateOpen(true);
               }}
-              sx={{ display: 'flex', width: '100%', cursor: 'pointer', alignItems: 'center', justifyContent: 'space-between', borderRadius: '4px', px: '0.625rem', py: '0.375rem', textAlign: 'left', fontSize: 'var(--fs-base)', color: 'var(--text-primary)', '&:hover': { backgroundColor: 'var(--bg-hover)' } }}
+              sx={{ display: 'flex', width: '100%', cursor: 'pointer', alignItems: 'center', justifyContent: 'flex-start', gap: '0.625rem', px: '0.875rem', py: '0.5rem', textAlign: 'left', fontSize: 'var(--fs-base)', color: 'var(--text-primary)', '&:hover': { backgroundColor: 'var(--bg-hover)' } }}
             >
-              <Box component="span" sx={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{env.name}</Box>
-              {activeEnvId === env.id && <Check size={ICON_SM} style={{ flexShrink: 0, color: 'var(--accent)' }} />}
+              <BoxIcon size={15} style={{ color: 'var(--text-secondary)', flexShrink: 0 }} />
+              <Box component="span">新建环境</Box>
             </ButtonBase>
-          ))}
-
-          <Box sx={{ my: '0.25rem', borderTop: '1px solid var(--border-subtle)', borderColor: 'var(--border-subtle)' }} />
-
-          {creating ? (
-            <Box sx={{ display: 'flex', alignItems: 'center', gap: '0.25rem', px: '0.25rem', py: '0.25rem' }}>
-              <TextInput
-                autoFocus
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleCreate();
-                  if (e.key === 'Escape') setCreating(false);
-                }}
-                placeholder="环境名称..."
-                sx={{ height: '1.75rem', minWidth: 0, flex: '1 1 0%', borderRadius: '0.25rem', border: '1px solid var(--border-subtle)', borderColor: 'var(--accent)', backgroundColor: '#222224', px: '0.5rem', fontSize: 'var(--fs-base)', color: 'var(--text-primary)', outline: 'none' }}
-              />
+          ) : (
+            <>
               <ButtonBase
                 type="button"
-                onClick={handleCreate}
-                sx={{ height: '1.75rem', flexShrink: 0, cursor: 'pointer', borderRadius: '0.25rem', backgroundColor: 'var(--accent)', px: '0.5rem', fontSize: 'var(--fs-sm)', fontWeight: 500, color: '#1b1b1c' }}
+                onClick={() => {
+                  selectEnvironment(null);
+                  setOpen(false);
+                }}
+                sx={{ display: 'flex', width: '100%', cursor: 'pointer', alignItems: 'center', justifyContent: 'flex-start', gap: '0.625rem', px: '0.875rem', py: '0.5rem', textAlign: 'left', fontSize: 'var(--fs-base)', color: !activeEnv ? 'var(--accent)' : 'var(--text-primary)', '&:hover': { backgroundColor: 'var(--bg-hover)' } }}
               >
-                添加
+                <AskableGlyph code={GLYPH.RECORD_CUBE_SLASH} size={15} />
+                <Box component="span">不设环境</Box>
               </ButtonBase>
-            </Box>
-          ) : (
-            <ButtonBase
-              type="button"
-              onClick={() => setCreating(true)}
-              sx={{ display: 'flex', width: '100%', cursor: 'pointer', alignItems: 'center', gap: '0.375rem', borderRadius: '4px', px: '0.625rem', py: '0.375rem', textAlign: 'left', fontSize: 'var(--fs-base)', color: 'var(--text-primary)', '&:hover': { backgroundColor: 'var(--bg-hover)' } }}
-            >
-              <BoxIcon size={ICON_SM} style={{ color: 'var(--text-secondary)' }} />
-              <Box component="span">新建环境</Box>
-              <Plus size={ICON_SM} style={{ marginLeft: 'auto', color: 'var(--text-muted)' }} />
-            </ButtonBase>
+
+              {environments.map((env) => (
+                <ButtonBase
+                  key={env.id}
+                  type="button"
+                  onClick={() => {
+                    selectEnvironment(env.id);
+                    setOpen(false);
+                  }}
+                  sx={{ display: 'flex', width: '100%', cursor: 'pointer', alignItems: 'center', justifyContent: 'flex-start', gap: '0.625rem', px: '0.875rem', py: '0.5rem', textAlign: 'left', fontSize: 'var(--fs-base)', color: activeEnvId === env.id ? 'var(--accent)' : 'var(--text-primary)', '&:hover': { backgroundColor: 'var(--bg-hover)' } }}
+                >
+                  <BoxIcon size={15} style={{ color: env.color || 'var(--text-secondary)', flexShrink: 0 }} />
+                  <Box component="span" sx={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{env.name}</Box>
+                </ButtonBase>
+              ))}
+            </>
           )}
         </Box>
       )}
+
+      <AskableModal
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        title="新建环境"
+        width={440}
+        inset={false}
+        footerRight={
+          <>
+            <AskableModalActionButton onClick={() => setCreateOpen(false)}>取消</AskableModalActionButton>
+            <AskableModalActionButton
+              disabled={!newName.trim()}
+              onClick={() => void handleCreateSubmit()}
+            >
+              完成
+            </AskableModalActionButton>
+          </>
+        }
+      >
+        <Box sx={{ px: '18px', pt: '4px', pb: '8px' }}>
+          <Box sx={{ fontSize: 'var(--fs-sm)', color: 'var(--text-secondary)', mb: '6px' }}>
+            名称
+            <Box component="span" sx={{ color: '#ef4444', ml: '3px' }}>
+              *
+            </Box>
+          </Box>
+          <Input
+            autoFocus
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && newName.trim()) {
+                e.preventDefault();
+                void handleCreateSubmit();
+              }
+            }}
+            sx={{
+              width: '100%',
+              backgroundColor: '#2B2B2B',
+              borderColor: 'var(--accent)',
+              '&:focus-within': { borderColor: 'var(--accent)' },
+            }}
+          />
+        </Box>
+      </AskableModal>
     </Box>
   );
 };

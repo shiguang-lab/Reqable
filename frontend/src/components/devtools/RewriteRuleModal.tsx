@@ -1,21 +1,36 @@
-import { ICON_SM } from '../../designsystem/iconSizes';
-import { styled } from '@mui/material/styles';
+import { ICON_MD, ICON_SM } from '../../designsystem/iconSizes';
 import type { SxProps, Theme } from '@mui/material/styles';
 import Box from '@mui/material/Box';
 import { TextInput } from '../ui/input';
-import { selectMethodColor } from '../atoms/Badges';
 import ButtonBase from '@mui/material/ButtonBase';
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDownUp, Pencil, Plus, Sparkles, Trash2 } from 'lucide-react';
-import { SleepingClipboardIcon } from '../atoms/AskableIcons';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDownUp, Folder, Pencil, Plus, Trash2, X } from 'lucide-react';
+import { AskableGlyph, GLYPH, SleepingClipboardIcon } from '../atoms/AskableIcons';
 import { api } from '../../services/api';
 import { useAppStore } from '../../store/appStore';
-import { Button, Checkbox, Dialog, DialogContent, DialogHeader, DialogTitle, Input, Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
+import {
+  Button,
+  Checkbox,
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  HttpMethodSelect,
+  Input,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
   Scrollbar,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+  UrlMatchField,
 } from '../ui';
-import { CodeViewer } from './CodeViewer';
+import { CodeViewer, type CodeViewerLanguage } from './CodeViewer';
 import { ModifyItemDialog, modifyTypeLabel } from './ModifyItemDialog';
-import type { HeaderEntry, RewriteModifyItem, RewriteRule } from '../../types/models';
+import type { HeaderEntry, RewriteBodyType, RewriteModifyItem, RewriteRule } from '../../types/models';
 
 const ACTION_TITLES: Record<number, string> = {
   0: '重定向URL',
@@ -116,234 +131,108 @@ function modifySummary(item: RewriteModifyItem): string {
   return `${m.pattern || '(空)'} → ${m.replacement || '(空)'}`;
 }
 
-type Section = 'line' | 'headers' | 'body';
+const HTML_VOID_TAGS = new Set([
+  'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+  'link', 'meta', 'param', 'source', 'track', 'wbr',
+]);
 
-/** Default 38px bordered row wrapping a method select / input / wildcard tip. */
-const FieldRow = styled(Box)({
-  display: 'flex',
-  height: '38px',
-  alignItems: 'stretch',
-  borderRadius: '2px',
-  border: '1px solid var(--border-subtle)',
-  borderColor: 'var(--border-strong)',
-  backgroundColor: 'transparent',
-  transition: 'background-color 150ms, border-color 150ms, color 150ms, fill 150ms, stroke 150ms',
-});
-
-const URL_COLORS = { scheme: '#a4c27c', host: '#d62a70', path: '#7caceb' };
-
-type UrlSpan = { text: string; color: string };
-
-/** Split a URL pattern into scheme / host / path spans for syntax coloring. */
-function splitUrl(value: string): UrlSpan[] {
-  if (!value) return [];
-  const spans: UrlSpan[] = [];
-  const scheme = value.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)/);
-  let rest = value;
-  if (scheme) {
-    spans.push({ text: scheme[1], color: URL_COLORS.scheme });
-    rest = value.slice(scheme[1].length);
-  }
-  const cut = rest.search(/[\/?#]/);
-  const host = cut === -1 ? rest : rest.slice(0, cut);
-  const tail = cut === -1 ? '' : rest.slice(cut);
-  if (host) spans.push({ text: host, color: URL_COLORS.host });
-  if (tail) spans.push({ text: tail, color: URL_COLORS.path });
-  return spans;
+function formatMarkup(markup: string, indentStr = '  '): string {
+  const clean = markup.replace(/>\s+</g, '><').trim();
+  const tokens = clean.replace(/(>)(<)(\/*)/g, '$1\n$2$3').split('\n');
+  let pad = 0;
+  return tokens
+    .map((node) => {
+      let delta = 0;
+      if (/^<\/[\w:-]+/.test(node)) {
+        pad = Math.max(0, pad - 1);
+      } else {
+        const openMatch = node.match(/^<([\w:-]+)(?:\s[^>]*)?>/);
+        if (
+          openMatch &&
+          !/^<[\w:-]+[^>]*\/>/.test(node) &&
+          !HTML_VOID_TAGS.has(openMatch[1].toLowerCase()) &&
+          !/<\/[\w:-]+>$/.test(node)
+        ) {
+          delta = 1;
+        }
+      }
+      const line = indentStr.repeat(pad) + node;
+      pad += delta;
+      return line;
+    })
+    .join('\n');
 }
 
-const URL_FONT = {
-  fontFamily: 'var(--font-mono)',
-  fontVariantNumeric: 'tabular-nums',
-  fontSize: 'var(--fs-lg)',
-  lineHeight: '18px',
-} as const;
-
-const URL_EDIT_SX = {
-  ...URL_FONT,
-  whiteSpace: 'pre-wrap',
-  wordBreak: 'break-all',
-} as const;
-
-/**
- * Single DOM node that grows in place on focus: collapsed = one line,
- * expanded = multi-line editor overlaid on the fields below. No DOM swap,
- * so the top-left corner never shifts between the two states.
- */
-const HighlightedUrlInput: React.FC<{
-  value: string;
-  onChange: (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => void;
-  placeholder?: string;
-  trailing?: React.ReactNode;
-}> = ({ value, onChange, placeholder, trailing }) => {
-  const rootRef = useRef<HTMLDivElement>(null);
-  const textRef = useRef<HTMLTextAreaElement>(null);
-  const layerRef = useRef<HTMLDivElement>(null);
-  const [editing, setEditing] = useState(false);
-  const [scrollLeft, setScrollLeft] = useState(0);
-  const spans = useMemo(() => splitUrl(value), [value]);
-
-  const coloredSpans = spans.length
-    ? spans.map((s, i) => <Box component="span" key={i} sx={{ color: s.color }}>{s.text}</Box>)
-    : <Box component="span" sx={{ color: 'var(--text-muted)' }}>{placeholder}</Box>;
-  const rightPad = trailing ? '40px' : '0.5rem';
-  const textWidth = trailing ? 'calc(100% - 40px)' : '100%';
-
-  useEffect(() => {
-    if (!editing) return;
-    const onDown = (e: MouseEvent) => {
-      if (rootRef.current?.contains(e.target as Node)) return;
-      setEditing(false);
+function transformBodyText(
+  raw: string,
+  mode: 'compress' | 'beautify'
+): { ok: true; value: string } | { ok: false; error: string } {
+  if (!raw.trim()) return { ok: true, value: raw };
+  try {
+    const parsed = JSON.parse(raw);
+    return {
+      ok: true,
+      value: mode === 'compress' ? JSON.stringify(parsed) : JSON.stringify(parsed, null, 2),
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') { setEditing(false); textRef.current?.blur(); }
+  } catch {
+    // Fall through to XML/HTML check
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('<') && trimmed.endsWith('>')) {
+    return {
+      ok: true,
+      value: mode === 'compress' ? trimmed.replace(/>\s+</g, '><') : formatMarkup(trimmed),
     };
-    document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => { document.removeEventListener('mousedown', onDown); document.removeEventListener('keydown', onKey); };
-  }, [editing]);
-
-  useLayoutEffect(() => {
-    if (!editing) {
-      if (layerRef.current) layerRef.current.style.height = '';
-      if (textRef.current) {
-        textRef.current.style.height = '';
-        textRef.current.scrollTop = 0;
-      }
-      return;
-    }
-    if (!textRef.current) return;
-    const el = textRef.current;
-    el.style.height = '0px';
-    const h = Math.max(36, el.scrollHeight);
-    el.style.height = `${h}px`;
-    if (layerRef.current) layerRef.current.style.height = `${h}px`;
-  }, [editing, value]);
-
-  const startEditing = () => {
-    setEditing(true);
-    requestAnimationFrame(() => textRef.current?.focus());
+  }
+  return {
+    ok: false,
+    error: mode === 'compress' ? '仅支持压缩 JSON 或 XML/HTML 内容' : '仅支持美化 JSON 或 XML/HTML 内容',
   };
+}
 
-  return (
-    <Box
-      ref={rootRef}
-      onMouseDown={(e) => {
-        if ((e.target as HTMLElement).closest('[data-url-trailing]')) return;
-        if (!editing) { e.preventDefault(); startEditing(); }
-      }}
-      sx={{
-        position: 'relative',
-        display: 'flex',
-        minWidth: 0,
-        flex: '1 1 0%',
-        alignItems: 'stretch',
-        cursor: 'text',
-        zIndex: editing ? 1500 : undefined,
-        ...(editing ? {} : {
-          '&:focus-within::after': {
-            content: '""',
-            position: 'absolute',
-            inset: 0,
-            border: '1px solid var(--accent)',
-            borderRadius: '1px',
-            pointerEvents: 'none',
-            zIndex: 3,
-          },
-        }),
-      }}
-    >
-      {/* Colored text layer: same node, switches from one line to wrapping. */}
-      <Box
-        ref={layerRef}
-        aria-hidden
-        sx={{
-          position: 'absolute',
-          left: 0,
-          top: 0,
-          width: editing ? '100%' : textWidth,
-          height: editing ? 'auto' : '100%',
-          boxSizing: 'border-box',
-          display: 'flex',
-          alignItems: 'flex-start',
-          overflow: 'hidden',
-          pointerEvents: 'none',
-          px: '0.5rem',
-          pr: editing ? rightPad : '0.5rem',
-          py: '8px',
-          zIndex: 1,
-          border: '1px solid',
-          borderColor: editing ? 'var(--accent)' : 'transparent',
-          borderRadius: '2px',
-          ...(editing ? {
-            backgroundColor: 'var(--bg-elevated)',
-            boxShadow: '0 8px 24px rgba(0,0,0,0.45)',
-          } : {}),
-          ...URL_FONT,
-          whiteSpace: editing ? 'pre-wrap' : 'nowrap',
-          ...(editing ? { wordBreak: 'break-all' } : {}),
-        }}
-      >
-        <Box component="span" sx={{ display: 'block', minWidth: 0, transform: editing ? undefined : `translateX(${-scrollLeft}px)` }}>{coloredSpans}</Box>
-      </Box>
+function detectBodyLanguage(body: string, headersText: string): CodeViewerLanguage {
+  const trimmed = body.trim();
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    return 'json';
+  }
+  if (trimmed.startsWith('<')) {
+    if (/^<(?:!doctype\s+html|html|head|body|div|span|p|a|ul|li|table|script|style)\b/i.test(trimmed)) {
+      return 'html';
+    }
+    return 'xml';
+  }
+  const ctMatch = headersText.match(/^\s*content-type\s*:\s*([^\r\n;]+)/im);
+  const ct = ctMatch?.[1]?.trim().toLowerCase() ?? '';
+  if (ct.includes('json')) return 'json';
+  if (ct.includes('html')) return 'html';
+  if (ct.includes('xml')) return 'xml';
+  if (ct.includes('javascript') || ct.includes('ecmascript')) return 'js';
+  return 'text';
+}
 
-      {/* Transparent editor over the colored layer; one node in both states. */}
-      <Box
-        component="textarea"
-        ref={textRef}
-        rows={1}
-        value={value}
-        onChange={onChange}
-        onScroll={(e) => { if (!editing) setScrollLeft(e.currentTarget.scrollLeft); }}
-        onFocus={() => { if (!editing) setEditing(true); }}
-        spellCheck={false}
-        sx={{
-          position: 'absolute',
-          left: 0,
-          top: 0,
-          width: editing ? '100%' : textWidth,
-          height: editing ? 'auto' : '100%',
-          minHeight: 0,
-          boxSizing: 'border-box',
-          m: 0,
-          p: 0,
-          border: '1px solid transparent',
-          outline: 'none',
-          resize: 'none',
-          backgroundColor: 'transparent',
-          color: 'transparent',
-          caretColor: 'var(--text-primary)',
-          px: '0.5rem',
-          pr: editing ? rightPad : '0.5rem',
-          py: '8px',
-          zIndex: 2,
-          ...URL_FONT,
-          whiteSpace: editing ? 'pre-wrap' : 'nowrap',
-          ...(editing ? { wordBreak: 'break-all' } : { overflowX: 'hidden', overflowY: 'hidden' }),
-          '&::placeholder': { color: 'transparent' },
-          '&::selection': { backgroundColor: 'rgba(124, 172, 235, 0.3)' },
-        }}
-      />
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
 
-      {trailing && (
-        <Box
-          data-url-trailing
-          sx={{
-            position: 'absolute',
-            right: '5px',
-            top: '5px',
-            zIndex: 3,
-            display: 'flex',
-            flexShrink: 0,
-            alignItems: 'center',
-          }}
-        >
-          {trailing}
-        </Box>
-      )}
-    </Box>
-  );
+const BODY_TOOL_BTN_SX: SxProps<Theme> = {
+  display: 'inline-flex',
+  width: 26,
+  height: 26,
+  alignItems: 'center',
+  justifyContent: 'center',
+  borderRadius: '9999px',
+  color: 'var(--text-secondary)',
+  transition: 'background-color 150ms, color 150ms',
+  '&:hover': { backgroundColor: 'var(--bg-hover)' },
 };
+
+type Section = 'line' | 'headers' | 'body';
 
 export const RewriteRuleModal: React.FC = () => {
   const open = useAppStore((s) => s.rewriteRuleModalOpen);
@@ -359,12 +248,20 @@ export const RewriteRuleModal: React.FC = () => {
   const [itemDialogOpen, setItemDialogOpen] = useState(false);
   const [editingItem, setEditingItem] = useState<RewriteModifyItem | null>(null);
   const [statusDraft, setStatusDraft] = useState('');
+  const [bodyWrap, setBodyWrap] = useState(true);
+  const [bodyTypeDraft, setBodyTypeDraft] = useState<RewriteBodyType>(1);
+  const [textPayloadDraft, setTextPayloadDraft] = useState('');
+  const [filePathDraft, setFilePathDraft] = useState('');
+  const [fileDragging, setFileDragging] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!open || !draft) return;
     const cloned = structuredClone(draft);
     if (cloned.url.includes('*')) cloned.wildcard = true;
     if ((cloned.action.excludeUrl ?? '').includes('*')) cloned.action.excludeWildcard = true;
+    const initialBodyType = (cloned.action.body?.type ?? 1) as RewriteBodyType;
+    const initialPayload = cloned.action.body?.payload ?? '';
     setRule(cloned);
     setSection('line');
     setHeadersText(headersToText(draft.action.headers));
@@ -372,6 +269,11 @@ export const RewriteRuleModal: React.FC = () => {
     setStatusDraft(statusLabel(draft.action.code ?? 200, draft.action.statusText));
     setItemDialogOpen(false);
     setEditingItem(null);
+    setBodyWrap(true);
+    setBodyTypeDraft(initialBodyType);
+    setTextPayloadDraft(initialBodyType === 2 ? '' : initialPayload);
+    setFilePathDraft(initialBodyType === 2 ? initialPayload : '');
+    setFileDragging(false);
   }, [open, draft]);
 
   const filteredStatuses = useMemo(
@@ -391,7 +293,6 @@ export const RewriteRuleModal: React.FC = () => {
   const lineEnabled = isReplaceRequest ? Boolean(rule.action.requestLineEnabled) : Boolean(rule.action.statusLineEnabled);
   const headersEnabled = Boolean(rule.action.headersEnabled);
   const bodyEnabled = Boolean(rule.action.bodyEnabled);
-  const bodyText = rule.action.body?.payload ?? '';
   const urlHasWildcard = Boolean(rule.wildcard);
   const excludeHasWildcard = Boolean(rule.action.excludeWildcard);
 
@@ -410,6 +311,65 @@ export const RewriteRuleModal: React.FC = () => {
       else r.action.statusLineEnabled = value;
     });
 
+  const payloadForBodyType = (t: RewriteBodyType) => (t === 0 ? '' : t === 2 ? filePathDraft : textPayloadDraft);
+
+  const selectBodyType = (nextType: RewriteBodyType) => {
+    setBodyTypeDraft(nextType);
+    patch((r) => {
+      r.action.body = { type: nextType, payload: payloadForBodyType(nextType) };
+    });
+  };
+
+  const updateBodyText = (next: string) => {
+    setTextPayloadDraft(next);
+    patch((r) => {
+      r.action.body = { type: 1, payload: next };
+    });
+  };
+
+  const updateBodyFilePath = (nextPath: string) => {
+    setFilePathDraft(nextPath);
+    patch((r) => {
+      r.action.body = { type: 2, payload: nextPath };
+    });
+  };
+
+  const handlePickedBrowserFile = async (file: File) => {
+    const nativePath = (file as File & { path?: string }).path;
+    if (nativePath) {
+      updateBodyFilePath(nativePath);
+      return;
+    }
+    try {
+      const buf = await file.arrayBuffer();
+      const stagedPath = await api.stageRewriteBodyFile(file.name, arrayBufferToBase64(buf));
+      if (stagedPath) updateBodyFilePath(stagedPath);
+    } catch {
+      showToast('读取文件失败', { variant: 'error' });
+    }
+  };
+
+  const chooseBodyFile = async () => {
+    const dir = filePathDraft ? filePathDraft.replace(/[\\/][^\\/]+$/, '') : '';
+    const picked = await api.pickFile(dir);
+    if (picked === null) {
+      fileInputRef.current?.click();
+      return;
+    }
+    if (picked) updateBodyFilePath(picked);
+  };
+
+  const applyBodyTransform = (mode: 'compress' | 'beautify') => {
+    const res = transformBodyText(textPayloadDraft, mode);
+    if (!res.ok) {
+      showToast(res.error, { variant: 'error' });
+      return;
+    }
+    if (res.value !== textPayloadDraft) {
+      updateBodyText(res.value);
+    }
+  };
+
   const save = async () => {
     // 官方：URL 为必填；未填时关闭弹窗不落库
     if (!rule.url.trim()) return;
@@ -422,7 +382,7 @@ export const RewriteRuleModal: React.FC = () => {
         type: actionType,
         excludeWildcard: excludeHasWildcard,
         headers: textToHeaders(headersText),
-        body: { type: 1, payload: bodyText },
+        body: { type: bodyTypeDraft, payload: payloadForBodyType(bodyTypeDraft) },
       },
     };
     const cfg = await api.saveRewriteRule(finalRule);
@@ -509,105 +469,6 @@ export const RewriteRuleModal: React.FC = () => {
       if (item) item.isEnabled = enabled;
     });
 
-  const methodSelect = (
-    <Select
-      value={rule.method || '__any__'}
-      onValueChange={(v) => {
-        patch((r) => {
-          r.method = v === '__any__' ? '' : v;
-        });
-      }}
-    >
-      <SelectTrigger solidCaret sx={{ fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums', height: '100%', width: '85px', color: selectMethodColor(rule.method || 'ANY'), flexShrink: 0, borderRadius: 0, borderWidth: '0px', borderStyle: 'solid', backgroundColor: 'transparent', px: '0.5rem', fontSize: 'var(--fs-base)', '&:hover': { backgroundColor: 'var(--bg-hover)', borderColor: 'transparent' }, '&.Mui-focused': { borderColor: 'transparent' } }}>
-        <SelectValue />
-      </SelectTrigger>
-      <SelectContent>
-        <SelectItem value="__any__" sx={{ color: 'var(--text-primary)' }}>ANY</SelectItem>
-        {METHODS.filter((m) => m !== 'ANY').map((m) => (
-          <SelectItem key={m} value={m} sx={{ color: selectMethodColor(m) }}>
-            {m}
-          </SelectItem>
-        ))}
-      </SelectContent>
-    </Select>
-  );
-
-  const wildcardHint = (enabled: boolean, onToggle: () => void) => (
-    <ButtonBase
-      type="button"
-      onPointerDown={(e) => {
-        e.preventDefault();
-        onToggle();
-      }}
-      sx={[
-        {
-          display: 'flex',
-          height: 18,
-          cursor: 'pointer',
-          userSelect: 'none',
-          alignItems: 'center',
-          borderRadius: '9999px',
-          padding: '0 7px',
-          fontSize: 'var(--fs-sm)',
-          lineHeight: 1,
-          transition: 'background-color 150ms, color 150ms',
-          '&:active': { filter: 'brightness(90%)' },
-        },
-        enabled
-          ? {
-              color: 'var(--warn-yellow)',
-              '&:hover': { backgroundColor: 'color-mix(in srgb, var(--warn-yellow) 14%, transparent)' },
-            }
-          : { color: 'var(--text-muted)', '&:hover': { backgroundColor: 'var(--bg-hover)' } },
-      ]}
-    >
-      通配符{enabled ? '已启用' : '已禁用'}
-    </ButtonBase>
-  );
-
-  const wildcardTip = (enabled: boolean, onToggle?: () => void) => {
-    const glyph = (
-      <Box component="span" sx={[{ fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums', fontSize: 'var(--fs-lg)', lineHeight: 'on', letterSpacing: '-1px' }, enabled ? { color: 'var(--warn-yellow)' } : { color: 'var(--text-muted)' }]}>
-        *?
-      </Box>
-    );
-    if (!onToggle) {
-      return <Box component="span" sx={{ pointerEvents: 'none', display: 'flex', height: '24px', width: '24px', flexShrink: 0, alignSelf: 'center', userSelect: 'none', alignItems: 'center', justifyContent: 'center' }}>{glyph}</Box>;
-    }
-    return (
-      <ButtonBase
-        type="button"
-        onPointerDown={(e) => {
-          e.preventDefault();
-          onToggle();
-        }}
-        title={enabled ? '通配符已启用，点击禁用' : '通配符已禁用，点击启用'}
-        sx={[
-          {
-            marginRight: '4px',
-            display: 'flex',
-            height: 24,
-            width: 24,
-            flexShrink: 0,
-            alignSelf: 'center',
-            cursor: 'pointer',
-            userSelect: 'none',
-            alignItems: 'center',
-            justifyContent: 'center',
-            borderRadius: '50%',
-            transition: 'background-color 150ms',
-            '&:active': { filter: 'brightness(90%)' },
-          },
-          enabled
-            ? { '&:hover': { backgroundColor: 'color-mix(in srgb, var(--warn-yellow) 14%, transparent)' } }
-            : { '&:hover': { backgroundColor: 'var(--bg-hover)' } },
-        ]}
-      >
-        {glyph}
-      </ButtonBase>
-    );
-  };
-
   return (
     <Dialog open={open} onOpenChange={(next) => { if (!next) { void save(); close(); } }}>
       <DialogContent sx={[{ width: 'min(992px,94vw)' }, isModify ? { height: 'min(640px,88vh)' } : { height: 'min(662px,88vh)' }]}>
@@ -621,54 +482,63 @@ export const RewriteRuleModal: React.FC = () => {
             <Input value={rule.name} onChange={(e) => patch((r) => { r.name = e.target.value; })} placeholder="未命名" />
           </Box>
 
-          <Box>
-            <Box sx={{ mb: '4px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <Box sx={{ fontSize: 'var(--fs-sm)', color: 'var(--text-secondary)' }}>
-                URL <Box component="span" sx={{ color: '#f87171' }}>*</Box>
-              </Box>
-              {wildcardHint(urlHasWildcard, () => patch((r) => { r.wildcard = !r.wildcard; }))}
-            </Box>
-            <FieldRow>
-              {methodSelect}
-              <Box sx={{ width: '1px', flexShrink: 0, backgroundColor: 'var(--border-subtle)' }} />
-              <HighlightedUrlInput
-                value={rule.url}
-                onChange={(e) => patch((r) => { r.url = e.target.value; if (r.url.includes('*')) r.wildcard = true; })}
-                placeholder="https://example.com/*"
-                trailing={wildcardTip(urlHasWildcard, () => patch((r) => { r.wildcard = !r.wildcard; }))}
-              />
-            </FieldRow>
-          </Box>
+          <UrlMatchField
+            value={rule.url}
+            onChange={(url) =>
+              patch((r) => {
+                r.url = url;
+              })
+            }
+            required
+            showMethod
+            method={rule.method || ''}
+            onMethodChange={(method) =>
+              patch((r) => {
+                r.method = method;
+              })
+            }
+            showWildcard
+            wildcard={urlHasWildcard}
+            onWildcardChange={(enabled) =>
+              patch((r) => {
+                r.wildcard = enabled;
+              })
+            }
+            placeholder="https://example.com/*"
+          />
 
           {actionType === 0 && (
             <Scrollbar scrollX={false} defer={false} sx={{ display: 'flex', minHeight: 0, flex: '1 1 0%', flexDirection: 'column', gap: '15px', mx: '-15px', px: '15px' }}>
-              <Box>
-                <Box sx={{ mb: '4px', display: 'block', fontSize: 'var(--fs-sm)', color: 'var(--text-secondary)' }}>
-                  重定向到 <Box component="span" sx={{ color: '#f87171' }}>*</Box>
-                </Box>
-                <FieldRow>
-                  <HighlightedUrlInput
-                    value={rule.action.redirectUrl ?? ''}
-                    onChange={(e) => patch((r) => { r.action.redirectUrl = e.target.value; })}
-                    placeholder="http://localhost:8080/*"
-                  />
-                </FieldRow>
-              </Box>
+              <UrlMatchField
+                value={rule.action.redirectUrl ?? ''}
+                onChange={(url) =>
+                  patch((r) => {
+                    r.action.redirectUrl = url;
+                  })
+                }
+                required
+                label="重定向到"
+                showWildcard={false}
+                placeholder="http://localhost:8080/*"
+              />
 
-              <Box>
-                <Box sx={{ mb: '4px', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <Box sx={{ fontSize: 'var(--fs-sm)', color: 'var(--text-secondary)' }}>排除URL（可选）</Box>
-                  {wildcardHint(excludeHasWildcard, () => patch((r) => { r.action.excludeWildcard = !r.action.excludeWildcard; }))}
-                </Box>
-                <FieldRow>
-                  <HighlightedUrlInput
-                    value={rule.action.excludeUrl ?? ''}
-                    onChange={(e) => patch((r) => { r.action.excludeUrl = e.target.value; if (r.action.excludeUrl?.includes('*')) r.action.excludeWildcard = true; })}
-                    placeholder="https://example.com/api/*"
-                    trailing={wildcardTip(excludeHasWildcard, () => patch((r) => { r.action.excludeWildcard = !r.action.excludeWildcard; }))}
-                  />
-                </FieldRow>
-              </Box>
+              <UrlMatchField
+                value={rule.action.excludeUrl ?? ''}
+                onChange={(url) =>
+                  patch((r) => {
+                    r.action.excludeUrl = url;
+                  })
+                }
+                label="排除URL（可选）"
+                showWildcard
+                wildcard={excludeHasWildcard}
+                onWildcardChange={(enabled) =>
+                  patch((r) => {
+                    r.action.excludeWildcard = enabled;
+                  })
+                }
+                placeholder="https://example.com/api/*"
+              />
 
               <Box>
                 <Box sx={{ display: 'flex', cursor: 'pointer', alignItems: 'center', gap: '0.5rem', ml: '-7.375px' }}>
@@ -699,21 +569,23 @@ export const RewriteRuleModal: React.FC = () => {
                         <>
                           <Box sx={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
                             <Box component="span" sx={{ fontSize: 'var(--fs-base)', color: 'var(--text-secondary)' }}>方法</Box>
-                            <Select
+                            <HttpMethodSelect
                               value={rule.action.method || 'GET'}
                               onValueChange={(v) => patch((r) => { r.action.method = v; })}
-                            >
-                              <SelectTrigger sx={{ height: '1.5rem', width: 'auto', gap: '0.25rem', borderWidth: '0px', borderStyle: 'solid', backgroundColor: 'transparent', px: '0px', fontSize: 'var(--fs-base)', '&:hover': { borderColor: 'transparent' }, '&.Mui-focused': { borderColor: 'transparent' } }}>
-                                <SelectValue />
-                              </SelectTrigger>
-                              <SelectContent>
-                                {METHODS.filter((m) => m !== 'ANY').map((m) => (
-                                  <SelectItem key={m} value={m}>
-                                    {m}
-                                  </SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
+                              methods={METHODS.filter((m) => m !== 'ANY')}
+                              triggerSx={{
+                                height: '1.5rem',
+                                width: 'auto',
+                                gap: '0.25rem',
+                                borderWidth: '0px',
+                                borderStyle: 'solid',
+                                backgroundColor: 'transparent',
+                                px: '0px',
+                                fontSize: 'var(--fs-base)',
+                                '&:hover': { borderColor: 'transparent' },
+                                '&.Mui-focused': { borderColor: 'transparent' },
+                              }}
+                            />
                             <Box sx={{ flex: '1 1 0%' }} />
                             <Button variant="ghost" size="icon-sm" title="移除请求行替换" onClick={() => setSectionEnabled(false)}>
                               <Trash2 size={ICON_SM} style={{ color: '#f87171' }} />
@@ -777,7 +649,7 @@ export const RewriteRuleModal: React.FC = () => {
                                   setStatusDraft(`${s.code} ${s.text}`);
                                   patch((r) => { r.action.code = s.code; r.action.statusText = s.text; });
                                 }}
-                                sx={[{ position: 'relative', display: 'flex', width: '100%', cursor: 'pointer', alignItems: 'center', gap: '0.625rem', px: '0.625rem', py: '5px', textAlign: 'left', fontSize: 'var(--fs-base)', transition: 'background-color 150ms, border-color 150ms, color 150ms, fill 150ms, stroke 150ms' }, (rule.action.code ?? 200) === s.code ? { backgroundColor: 'var(--bg-hover)', color: 'var(--warn-yellow)' } : { color: 'var(--text-primary)', '&:hover': { backgroundColor: 'var(--bg-hover)' } }]}
+                                sx={[{ position: 'relative', display: 'flex', width: '100%', cursor: 'pointer', alignItems: 'center', justifyContent: 'flex-start', gap: '0.625rem', px: '0.625rem', py: '5px', textAlign: 'left', fontSize: 'var(--fs-base)', transition: 'background-color 150ms, border-color 150ms, color 150ms, fill 150ms, stroke 150ms' }, (rule.action.code ?? 200) === s.code ? { backgroundColor: 'var(--bg-hover)', color: 'var(--warn-yellow)' } : { color: 'var(--text-primary)', '&:hover': { backgroundColor: 'var(--bg-hover)' } }]}
                               >
                                 <Box component="span"
                                   sx={[{ height: '11px', width: '11px', flexShrink: 0, borderRadius: '9999px', border: '1px solid var(--border-subtle)' }, (rule.action.code ?? 200) === s.code ? { borderWidth: '3.5px', borderStyle: 'solid', borderColor: 'var(--warn-yellow)' } : { borderColor: 'var(--text-muted)' }]}
@@ -827,39 +699,179 @@ export const RewriteRuleModal: React.FC = () => {
                       <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                         <Box sx={{ display: 'flex', alignItems: 'center', gap: '0.375rem' }}>
                           <Box component="span" sx={{ fontSize: 'var(--fs-base)', color: 'var(--text-secondary)' }}>类型</Box>
-                          <Select value="1" onValueChange={() => {}}>
+                          <Select
+                            value={String(bodyTypeDraft)}
+                            onValueChange={(v) => selectBodyType(Number(v) as RewriteBodyType)}
+                          >
                             <SelectTrigger sx={{ height: '1.5rem', width: 'auto', gap: '0.25rem', borderWidth: '0px', borderStyle: 'solid', backgroundColor: 'transparent', px: '0px', fontSize: 'var(--fs-base)', '&:hover': { borderColor: 'transparent' }, '&.Mui-focused': { borderColor: 'transparent' } }}>
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
                               <SelectItem value="1">文本</SelectItem>
+                              <SelectItem value="2">文件</SelectItem>
+                              <SelectItem value="0">无</SelectItem>
                             </SelectContent>
                           </Select>
                         </Box>
                         <Box sx={{ display: 'flex', alignItems: 'center', gap: '0.25rem' }}>
-                          <Button variant="ghost" size="icon-sm" title="格式化">
-                            <Sparkles size={ICON_SM} style={{ color: 'var(--warn-yellow)' }} />
-                          </Button>
-                          <Button variant="ghost" size="icon-sm" title="排序">
-                            <ArrowDownUp size={ICON_SM} />
-                          </Button>
-                          <Button variant="ghost" size="icon-sm" title="插入示例">
-                            <Sparkles size={ICON_SM} />
-                          </Button>
-                          <Button variant="ghost" size="icon-sm" title="清空" onClick={() => patch((r) => { r.action.body = { type: 1, payload: '' }; })}>
-                            <Trash2 size={ICON_SM} style={{ color: '#f87171' }} />
-                          </Button>
+                          {bodyTypeDraft === 1 && (
+                            <>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <ButtonBase
+                                    type="button"
+                                    aria-label="自动换行"
+                                    onClick={() => setBodyWrap((v) => !v)}
+                                    sx={[BODY_TOOL_BTN_SX, bodyWrap ? { color: 'var(--accent)' } : null]}
+                                  >
+                                    <AskableGlyph code={GLYPH.WORD_WRAP} size={ICON_MD} />
+                                  </ButtonBase>
+                                </TooltipTrigger>
+                                <TooltipContent>自动换行</TooltipContent>
+                              </Tooltip>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <ButtonBase
+                                    type="button"
+                                    aria-label="压缩"
+                                    onClick={() => applyBodyTransform('compress')}
+                                    sx={BODY_TOOL_BTN_SX}
+                                  >
+                                    <AskableGlyph code={GLYPH.COMPRESS} size={ICON_MD} />
+                                  </ButtonBase>
+                                </TooltipTrigger>
+                                <TooltipContent>压缩</TooltipContent>
+                              </Tooltip>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <ButtonBase
+                                    type="button"
+                                    aria-label="美化"
+                                    onClick={() => applyBodyTransform('beautify')}
+                                    sx={BODY_TOOL_BTN_SX}
+                                  >
+                                    <AskableGlyph code={GLYPH.REWRITE_MAGIC} size={ICON_MD} />
+                                  </ButtonBase>
+                                </TooltipTrigger>
+                                <TooltipContent>美化</TooltipContent>
+                              </Tooltip>
+                            </>
+                          )}
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <ButtonBase
+                                type="button"
+                                aria-label="删除"
+                                onClick={() => patch((r) => { r.action.bodyEnabled = false; })}
+                                sx={[BODY_TOOL_BTN_SX, { color: '#f87171' }]}
+                              >
+                                <AskableGlyph code={GLYPH.TRASH} size={ICON_MD} />
+                              </ButtonBase>
+                            </TooltipTrigger>
+                            <TooltipContent>删除</TooltipContent>
+                          </Tooltip>
                         </Box>
                       </Box>
-                      <Box sx={{ minHeight: 0, flex: '1 1 0%', overflow: 'hidden', borderRadius: '4px', border: '1px solid var(--border-subtle)', borderColor: 'var(--border-subtle)' }}>
-                        <CodeViewer
-                          value={bodyText}
-                          language="text"
-                          readOnly={false}
-                          themeMode={prefs.themeMode}
-                          onChange={(next) => patch((r) => { r.action.body = { type: 1, payload: next }; })}
-                        />
-                      </Box>
+
+                      {bodyTypeDraft === 1 && (
+                        <Box sx={{ minHeight: 0, flex: '1 1 0%', overflow: 'hidden', borderRadius: '4px', border: '1px solid var(--border-subtle)', borderColor: 'var(--border-subtle)' }}>
+                          <CodeViewer
+                            value={textPayloadDraft}
+                            language={detectBodyLanguage(textPayloadDraft, headersText)}
+                            readOnly={false}
+                            wrap={bodyWrap}
+                            themeMode={prefs.themeMode}
+                            onChange={updateBodyText}
+                          />
+                        </Box>
+                      )}
+
+                      {bodyTypeDraft === 2 && (
+                        <Box
+                          onClick={() => void chooseBodyFile()}
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            setFileDragging(true);
+                          }}
+                          onDragLeave={() => setFileDragging(false)}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            setFileDragging(false);
+                            const file = e.dataTransfer.files?.[0];
+                            if (file) void handlePickedBrowserFile(file);
+                          }}
+                          sx={{
+                            position: 'relative',
+                            minHeight: 0,
+                            flex: '1 1 0%',
+                            borderRadius: '6px',
+                            border: `1.5px dashed ${fileDragging ? 'var(--accent)' : 'var(--border-strong)'}`,
+                            backgroundColor: fileDragging ? 'color-mix(in srgb, var(--accent) 8%, transparent)' : 'transparent',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            gap: '0.625rem',
+                            px: '1rem',
+                            cursor: 'pointer',
+                            color: 'var(--text-muted)',
+                            transition: 'border-color 150ms, background-color 150ms',
+                            '&:hover': { borderColor: fileDragging ? 'var(--accent)' : 'var(--text-muted)' },
+                          }}
+                        >
+                          <input
+                            ref={fileInputRef}
+                            type="file"
+                            hidden
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              if (file) void handlePickedBrowserFile(file);
+                              e.target.value = '';
+                            }}
+                          />
+                          {filePathDraft.trim() ? (
+                            <>
+                              <Folder size={28} strokeWidth={1.5} style={{ color: 'var(--accent)' }} />
+                              <Box sx={{ fontSize: 'var(--fs-base)', fontWeight: 500, color: 'var(--text-primary)', wordBreak: 'break-all', textAlign: 'center' }}>
+                                {filePathDraft.split(/[\\/]/).pop() || filePathDraft}
+                              </Box>
+                              <Box sx={{ fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-sm)', color: 'var(--text-muted)', wordBreak: 'break-all', textAlign: 'center' }}>
+                                {filePathDraft}
+                              </Box>
+                              <Box sx={{ fontSize: 'var(--fs-xs)', color: 'var(--text-muted)' }}>
+                                点击或拖拽文件以替换
+                              </Box>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <ButtonBase
+                                    type="button"
+                                    aria-label="清空文件"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      updateBodyFilePath('');
+                                    }}
+                                    sx={[BODY_TOOL_BTN_SX, { position: 'absolute', top: '8px', right: '8px' }]}
+                                  >
+                                    <X size={ICON_SM} />
+                                  </ButtonBase>
+                                </TooltipTrigger>
+                                <TooltipContent>清空</TooltipContent>
+                              </Tooltip>
+                            </>
+                          ) : (
+                            <>
+                              <Folder size={28} strokeWidth={1.5} />
+                              <Box sx={{ fontSize: 'var(--fs-lg)' }}>拖拽文件到此处</Box>
+                            </>
+                          )}
+                        </Box>
+                      )}
+
+                      {bodyTypeDraft === 0 && (
+                        <Box sx={{ display: 'flex', minHeight: 0, flex: '1 1 0%', alignItems: 'center', justifyContent: 'center', color: 'var(--text-muted)', fontSize: 'var(--fs-base)' }}>
+                          无任何数据
+                        </Box>
+                      )}
                     </Box>
                   ) : (
                     <EnablePlaceholder onEnable={() => patch((r) => { r.action.bodyEnabled = true; })} />

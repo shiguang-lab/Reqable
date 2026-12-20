@@ -16,13 +16,21 @@ import (
 
 // RewriteEngine evaluates and applies Askable-compatible rewrite rules to HTTP requests and responses.
 type RewriteEngine struct {
-	mu     sync.RWMutex
-	config model.RewriteConfig
+	mu             sync.RWMutex
+	config         model.RewriteConfig
+	maxActiveRules int
 }
 
 // NewRewriteEngine initializes a RewriteEngine with the provided initial configuration.
 func NewRewriteEngine(cfg model.RewriteConfig) *RewriteEngine {
-	return &RewriteEngine{config: cloneConfig(cfg)}
+	return &RewriteEngine{config: cloneConfig(cfg), maxActiveRules: -1}
+}
+
+// SetMaxActiveRules caps the number of enabled rewrite rules evaluated at runtime (-1 = unlimited).
+func (e *RewriteEngine) SetMaxActiveRules(limit int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.maxActiveRules = limit
 }
 
 // GetConfig returns a deep copy of the current rewrite configuration.
@@ -88,6 +96,9 @@ func (e *RewriteEngine) activeRules() []model.RewriteRule {
 	sort.SliceStable(active, func(i, j int) bool {
 		return active[i].Order < active[j].Order
 	})
+	if e.maxActiveRules >= 0 && len(active) > e.maxActiveRules {
+		active = active[:e.maxActiveRules]
+	}
 	return active
 }
 
@@ -182,8 +193,16 @@ func (e *RewriteEngine) ApplyRequest(req *http.Request, body []byte) (*http.Requ
 		}
 	}
 
-	curReq.Body = io.NopCloser(bytes.NewReader(curBody))
-	curReq.ContentLength = int64(len(curBody))
+	if len(curBody) > 0 {
+		curReq.Body = io.NopCloser(bytes.NewReader(curBody))
+		curReq.ContentLength = int64(len(curBody))
+	} else if curReq.Method == http.MethodGet || curReq.Method == http.MethodHead {
+		curReq.Body = nil
+		curReq.ContentLength = 0
+	} else {
+		curReq.Body = http.NoBody
+		curReq.ContentLength = 0
+	}
 	return curReq, curBody, mockResp, matches, nil
 }
 

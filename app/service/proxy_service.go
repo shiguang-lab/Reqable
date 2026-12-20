@@ -4,10 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
+	"github.com/askable/askable/app/entitlement"
 	"github.com/askable/askable/app/eventbus"
 	"github.com/askable/askable/engine/model"
 	"github.com/askable/askable/engine/proxy"
@@ -42,6 +46,7 @@ type CAStatus struct {
 type ProxyService struct {
 	mu             sync.Mutex
 	proxySrv       *proxy.Server
+	entitlement    *entitlement.Manager
 	sysProxy       sysproxy.Manager
 	certMgr        *cert.Manager
 	store          *storage.Store
@@ -72,6 +77,13 @@ func NewProxyService(
 	}
 }
 
+// SetEntitlement attaches the entitlement manager for interception quota and feature checks.
+func (s *ProxyService) SetEntitlement(mgr *entitlement.Manager) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entitlement = mgr
+}
+
 // GetStatus returns the current proxy and CA status.
 func (s *ProxyService) GetStatus() ProxyStatus {
 	s.mu.Lock()
@@ -91,14 +103,21 @@ func (s *ProxyService) buildStatusLocked() ProxyStatus {
 		rec, rew = s.getExtras()
 	}
 	displayHost := s.displayHostLocked()
-	listenAddr := fmt.Sprintf("%s:%d", displayHost, s.prefs.ProxyPort)
-	if s.proxySrv.IsRunning() && s.proxySrv.Addr() != "" {
-		listenAddr = s.proxySrv.Addr()
+	port := s.prefs.ProxyPort
+	// Prefer the user-facing host for toast/copy. The raw bind addr is often
+	// 127.0.0.1 even when we advertise a LAN IP for phones / adb reverse.
+	if s.proxySrv.IsRunning() {
+		if _, boundPort, err := net.SplitHostPort(s.proxySrv.Addr()); err == nil {
+			if p, convErr := strconv.Atoi(boundPort); convErr == nil && p > 0 {
+				port = p
+			}
+		}
 	}
+	listenAddr := fmt.Sprintf("%s:%d", displayHost, port)
 	return ProxyStatus{
 		Running:             s.proxySrv.IsRunning(),
 		Host:                displayHost,
-		Port:                s.prefs.ProxyPort,
+		Port:                port,
 		ListenAddr:          listenAddr,
 		OverrideSystemProxy: s.sysProxyActive,
 		Recording:           rec,
@@ -110,28 +129,49 @@ func (s *ProxyService) buildStatusLocked() ProxyStatus {
 }
 
 func (s *ProxyService) bindHostLocked() string {
-	h := s.prefs.ProxyHost
-	if h == "" || h == "127.0.0.1" {
-		return "0.0.0.0"
+	if s.prefs != nil && s.prefs.LocalhostOnly {
+		return "127.0.0.1"
+	}
+	// Bind all IPv4 interfaces so both local system proxy (127.0.0.1)
+	// and external phones / VPN clients on any LAN IP can reach the proxy.
+	// startListen falls back to 127.0.0.1 if 0.0.0.0 hits EADDRINUSE.
+	return "0.0.0.0"
+}
+
+func (s *ProxyService) displayHostLocked() string {
+	h := strings.TrimSpace(s.prefs.ProxyHost)
+	// Never surface loopback in the status capsule when a LAN IP exists.
+	if h == "" || h == "127.0.0.1" || h == "0.0.0.0" {
+		if ip := detectLANIPv4(); ip != "" {
+			return ip
+		}
+		return "127.0.0.1"
 	}
 	return h
 }
 
-func (s *ProxyService) displayHostLocked() string {
-	h := s.prefs.ProxyHost
-	if h != "" && h != "127.0.0.1" && h != "0.0.0.0" {
-		return h
-	}
-	if ip := detectLANIPv4(); ip != "" {
-		return ip
-	}
-	return "127.0.0.1"
+func isAddrInUse(err error) bool {
+	return err != nil && (errors.Is(err, syscall.EADDRINUSE) || strings.Contains(strings.ToLower(err.Error()), "address already in use"))
 }
 
-// ListLocalIPs returns active IPv4 interface addresses for the capsule IP switcher popup.
+// startListen binds the preferred host, falling back to 127.0.0.1 when a
+// wildcard bind fails with EADDRINUSE (macOS allows a more-specific listener).
+func (s *ProxyService) startListen(port int) error {
+	s.mu.Lock()
+	host := s.bindHostLocked()
+	s.mu.Unlock()
+	addr := fmt.Sprintf("%s:%d", host, port)
+	err := s.proxySrv.Start(addr)
+	if err == nil || host == "127.0.0.1" || !isAddrInUse(err) {
+		return err
+	}
+	return s.proxySrv.Start(fmt.Sprintf("127.0.0.1:%d", port))
+}
+
+// ListLocalIPs returns non-loopback IPv4 addresses for the capsule IP switcher.
 func (s *ProxyService) ListLocalIPs() []string {
 	var ips []string
-	seen := make(map[string]struct{})
+	seen := map[string]struct{}{}
 	if ifaces, err := net.Interfaces(); err == nil {
 		for _, iface := range ifaces {
 			if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
@@ -158,21 +198,25 @@ func (s *ProxyService) ListLocalIPs() []string {
 			}
 		}
 	}
-	if len(ips) == 0 {
-		ips = append(ips, "127.0.0.1")
-	}
 	return ips
 }
 
 // SetDisplayHost selects which local interface IP to display in the status capsule.
-func (s *ProxyService) SetDisplayHost(host string) ProxyStatus {
+// The proxy continues listening on 0.0.0.0 so both 127.0.0.1 and LAN IPs stay reachable.
+func (s *ProxyService) SetDisplayHost(host string) (ProxyStatus, error) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		host = "127.0.0.1"
+	}
+
 	s.mu.Lock()
-	s.prefs.ProxyHost = strings.TrimSpace(host)
+	s.prefs.ProxyHost = host
 	_ = s.store.SavePrefs(*s.prefs)
 	st := s.buildStatusLocked()
 	s.mu.Unlock()
+
 	s.bus.Emit("proxy:state", st)
-	return st
+	return st, nil
 }
 
 // detectLANIPv4 selects the primary local LAN IPv4 address (skipping loopback, link-local, and point-to-point TUNs).
@@ -214,14 +258,15 @@ func detectLANIPv4() string {
 func (s *ProxyService) Start() (ProxyStatus, error) {
 	s.mu.Lock()
 	port := s.prefs.ProxyPort
-	addr := fmt.Sprintf("%s:%d", s.bindHostLocked(), port)
 	s.mu.Unlock()
 
-	if err := s.proxySrv.Start(addr); err != nil {
+	if err := s.startListen(port); err != nil {
 		return s.GetStatus(), formatListenError(port, err)
 	}
 
 	s.mu.Lock()
+	s.prefs.ProxyEnabled = true
+	_ = s.store.SavePrefs(*s.prefs)
 	if (s.prefs.AutoSystemProxy || s.prefs.OverrideSystemProxy) && s.sysProxy != nil {
 		if err := s.sysProxy.Enable(s.sysProxyHostLocked(), s.prefs.ProxyPort); err == nil {
 			s.sysProxyActive = true
@@ -230,6 +275,7 @@ func (s *ProxyService) Start() (ProxyStatus, error) {
 	st := s.buildStatusLocked()
 	s.mu.Unlock()
 	s.bus.Emit("proxy:state", st)
+	s.applyReverseProxies()
 	return st, nil
 }
 
@@ -240,6 +286,8 @@ func (s *ProxyService) Stop() (ProxyStatus, error) {
 		_ = s.sysProxy.Disable()
 		s.sysProxyActive = false
 	}
+	s.prefs.ProxyEnabled = false
+	_ = s.store.SavePrefs(*s.prefs)
 	s.mu.Unlock()
 
 	err := s.proxySrv.Stop()
@@ -247,6 +295,148 @@ func (s *ProxyService) Stop() (ProxyStatus, error) {
 	st := s.GetStatus()
 	s.bus.Emit("proxy:state", st)
 	return st, err
+}
+
+// applyReverseProxies starts enabled reverse-proxy listeners.
+func (s *ProxyService) applyReverseProxies() []proxy.ReverseProxyStatus {
+	s.mu.Lock()
+	enabled := s.prefs != nil && s.prefs.ReverseProxyEnabled
+	rules := []model.ReverseProxyRule{}
+	if s.prefs != nil {
+		rules = append(rules, s.prefs.ReverseProxies...)
+	}
+	bindHost := s.bindHostLocked()
+	proxyPort := 0
+	if s.prefs != nil {
+		proxyPort = s.prefs.ProxyPort
+	}
+	s.mu.Unlock()
+	filtered := make([]model.ReverseProxyRule, 0, len(rules))
+	for _, rule := range rules {
+		if rule.ListenPort == proxyPort {
+			rule.Enabled = false
+		}
+		filtered = append(filtered, rule)
+	}
+	if s.proxySrv == nil {
+		return nil
+	}
+	return s.proxySrv.ApplyReverseProxies(enabled, bindHost, filtered)
+}
+
+// GetReverseProxies returns saved reverse-proxy rules.
+func (s *ProxyService) GetReverseProxies() []model.ReverseProxyRule {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.prefs == nil || s.prefs.ReverseProxies == nil {
+		return []model.ReverseProxyRule{}
+	}
+	out := make([]model.ReverseProxyRule, len(s.prefs.ReverseProxies))
+	copy(out, s.prefs.ReverseProxies)
+	return out
+}
+
+// SetReverseProxyEnabled turns reverse-proxy listeners on or off.
+func (s *ProxyService) SetReverseProxyEnabled(enabled bool) ([]proxy.ReverseProxyStatus, error) {
+	s.mu.Lock()
+	s.prefs.ReverseProxyEnabled = enabled
+	if s.store != nil {
+		_ = s.store.SavePrefs(*s.prefs)
+	}
+	s.mu.Unlock()
+	if s.bus != nil {
+		s.bus.Emit("prefs:updated", s.prefsSnapshot())
+	}
+	return s.applyReverseProxies(), nil
+}
+
+// SaveReverseProxy creates or updates one reverse-proxy rule and applies listeners.
+func (s *ProxyService) SaveReverseProxy(rule model.ReverseProxyRule) ([]model.ReverseProxyRule, error) {
+	rule.Name = strings.TrimSpace(rule.Name)
+	rule.TargetURL = strings.TrimSpace(rule.TargetURL)
+	if rule.ListenPort < 1 || rule.ListenPort > 65535 {
+		return s.GetReverseProxies(), fmt.Errorf("反向代理端口无效")
+	}
+	parsed, err := url.Parse(rule.TargetURL)
+	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return s.GetReverseProxies(), fmt.Errorf("反向代理目标必须是 http 或 https 地址")
+	}
+	if rule.Name == "" {
+		rule.Name = parsed.Host
+	}
+	if strings.TrimSpace(rule.ID) == "" {
+		rule.ID = fmt.Sprintf("rp-%d", timeNowMilli())
+	}
+	s.mu.Lock()
+	if s.prefs.ProxyPort == rule.ListenPort {
+		s.mu.Unlock()
+		return s.GetReverseProxies(), fmt.Errorf("反向代理端口不能与抓包代理端口相同")
+	}
+	replaced := false
+	for i := range s.prefs.ReverseProxies {
+		if s.prefs.ReverseProxies[i].ID == rule.ID {
+			s.prefs.ReverseProxies[i] = rule
+			replaced = true
+			break
+		}
+		if s.prefs.ReverseProxies[i].ListenPort == rule.ListenPort {
+			s.mu.Unlock()
+			return s.GetReverseProxies(), fmt.Errorf("端口 %d 已被其他反向代理使用", rule.ListenPort)
+		}
+	}
+	if !replaced {
+		s.prefs.ReverseProxies = append(s.prefs.ReverseProxies, rule)
+	}
+	if s.store != nil {
+		_ = s.store.SavePrefs(*s.prefs)
+	}
+	out := append([]model.ReverseProxyRule{}, s.prefs.ReverseProxies...)
+	s.mu.Unlock()
+	if s.bus != nil {
+		s.bus.Emit("prefs:updated", s.prefsSnapshot())
+	}
+	s.applyReverseProxies()
+	return out, nil
+}
+
+// DeleteReverseProxy removes one reverse-proxy rule.
+func (s *ProxyService) DeleteReverseProxy(id string) []model.ReverseProxyRule {
+	s.mu.Lock()
+	kept := make([]model.ReverseProxyRule, 0, len(s.prefs.ReverseProxies))
+	for _, rule := range s.prefs.ReverseProxies {
+		if rule.ID != id {
+			kept = append(kept, rule)
+		}
+	}
+	s.prefs.ReverseProxies = kept
+	if s.store != nil {
+		_ = s.store.SavePrefs(*s.prefs)
+	}
+	out := append([]model.ReverseProxyRule{}, s.prefs.ReverseProxies...)
+	s.mu.Unlock()
+	if s.bus != nil {
+		s.bus.Emit("prefs:updated", s.prefsSnapshot())
+	}
+	s.applyReverseProxies()
+	return out
+}
+
+// ListReverseProxyStatus returns live reverse-proxy listener state.
+func (s *ProxyService) ListReverseProxyStatus() []proxy.ReverseProxyStatus {
+	return s.applyReverseProxies()
+}
+
+func (s *ProxyService) prefsSnapshot() model.AppPrefs {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.prefs == nil {
+		return model.AppPrefs{}
+	}
+	return *s.prefs
+}
+
+func timeNowMilli() int64 {
+	return time.Now().UnixMilli()
 }
 
 // SetPort updates the proxy port (restarting if already running).
@@ -258,12 +448,11 @@ func (s *ProxyService) SetPort(port int) (ProxyStatus, error) {
 	wasRunning := s.proxySrv.IsRunning()
 	s.prefs.ProxyPort = port
 	_ = s.store.SavePrefs(*s.prefs)
-	addr := fmt.Sprintf("%s:%d", s.bindHostLocked(), s.prefs.ProxyPort)
 	s.mu.Unlock()
 
 	if wasRunning {
 		_ = s.proxySrv.Stop()
-		if err := s.proxySrv.Start(addr); err != nil {
+		if err := s.startListen(port); err != nil {
 			return s.GetStatus(), formatListenError(port, err)
 		}
 		s.mu.Lock()
@@ -279,8 +468,8 @@ func (s *ProxyService) SetPort(port int) (ProxyStatus, error) {
 }
 
 func formatListenError(port int, err error) error {
-	if errors.Is(err, syscall.EADDRINUSE) || strings.Contains(strings.ToLower(err.Error()), "address already in use") {
-		return fmt.Errorf("端口 %d 已被占用（若原版 Askable 正在运行，即使暂停调试也会监听该端口），请退出原版 Askable 或点击顶部编辑按钮更换端口", port)
+	if isAddrInUse(err) {
+		return fmt.Errorf("端口 %d 已被占用（Askable 或其他代理工具在运行或暂停调试时也会占用该端口），请退出占用进程或点击顶部编辑按钮更换端口", port)
 	}
 	return err
 }
@@ -368,6 +557,7 @@ func (s *ProxyService) Shutdown() {
 	}
 	s.mu.Unlock()
 	_ = s.proxySrv.Stop()
+	s.proxySrv.StopReverseProxies()
 }
 
 // GetInterceptionConfig returns the active interception, throttling, gateway, mirror, and breakpoint rules.
@@ -377,6 +567,39 @@ func (s *ProxyService) GetInterceptionConfig() model.InterceptionConfig {
 
 // SetInterceptionConfig updates and persists proxy interception settings.
 func (s *ProxyService) SetInterceptionConfig(cfg model.InterceptionConfig) (model.InterceptionConfig, error) {
+	s.mu.Lock()
+	ent := s.entitlement
+	s.mu.Unlock()
+	if ent != nil {
+		if cfg.TurboMode {
+			if err := ent.RequireFeature(entitlement.FeatureTurboMode); err != nil {
+				return s.proxySrv.Interception().GetConfig(), err
+			}
+		}
+		if err := ent.CheckQuota(entitlement.QuotaGatewayActiveRules, countEnabledGateway(cfg.GatewayRules)); err != nil {
+			return s.proxySrv.Interception().GetConfig(), err
+		}
+		if err := ent.CheckQuota(entitlement.QuotaMirrorActiveRules, countEnabledMirror(cfg.MirrorRules)); err != nil {
+			return s.proxySrv.Interception().GetConfig(), err
+		}
+		if err := ent.CheckQuota(entitlement.QuotaBreakpointActiveRules, countEnabledBreakpoint(cfg.BreakpointRules)); err != nil {
+			return s.proxySrv.Interception().GetConfig(), err
+		}
+		customSSL := 0
+		for _, p := range cfg.SSLProxyProfiles {
+			if !p.Locked && p.ID != "ssl_bypass_apple" {
+				customSSL++
+			}
+		}
+		if err := ent.CheckQuota(entitlement.QuotaSSLCustomProfiles, customSSL); err != nil {
+			return s.proxySrv.Interception().GetConfig(), err
+		}
+		if cfg.Throttling.Enabled && !entitlement.IsBuiltinThrottling(cfg.Throttling) {
+			if err := ent.RequireFeature(entitlement.FeatureThrottlingCustom); err != nil {
+				return s.proxySrv.Interception().GetConfig(), err
+			}
+		}
+	}
 	if cfg.GatewayRules == nil {
 		cfg.GatewayRules = []model.GatewayRule{}
 	}
@@ -386,7 +609,15 @@ func (s *ProxyService) SetInterceptionConfig(cfg model.InterceptionConfig) (mode
 	if cfg.BreakpointRules == nil {
 		cfg.BreakpointRules = []model.BreakpointRule{}
 	}
+	if cfg.ScriptRules == nil {
+		cfg.ScriptRules = s.proxySrv.Interception().GetConfig().ScriptRules
+		if cfg.ScriptRules == nil {
+			cfg.ScriptRules = []model.ScriptRule{}
+		}
+	}
+	model.EnsureSSLProxyProfiles(&cfg)
 	s.proxySrv.Interception().SetConfig(cfg)
+	proxy.SetDNSCacheEnabled(!cfg.DNSCacheDisabled)
 	var err error
 	if !cfg.IncognitoMode && s.store != nil {
 		err = s.store.SaveInterceptionConfig(cfg)
@@ -409,6 +640,26 @@ func (s *ProxyService) ResolveBreakpoint(res model.BreakpointResolution) bool {
 
 // SetSecondaryProxy configures and persists an upstream HTTP/SOCKS5 secondary proxy URL.
 func (s *ProxyService) SetSecondaryProxy(rawURL string) (ProxyStatus, error) {
+	if err := s.checkSecondaryProxy(rawURL); err != nil {
+		return s.GetStatus(), err
+	}
+	enabled := 0
+	if strings.TrimSpace(rawURL) != "" {
+		enabled++
+	}
+	for _, rule := range s.GetSecondaryProxyRules() {
+		if rule.Enabled {
+			enabled++
+		}
+	}
+	s.mu.Lock()
+	ent := s.entitlement
+	s.mu.Unlock()
+	if ent != nil {
+		if err := ent.CheckQuota(entitlement.QuotaSecondaryProxies, enabled); err != nil {
+			return s.GetStatus(), err
+		}
+	}
 	if err := s.proxySrv.SetSecondaryProxy(rawURL); err != nil {
 		return s.GetStatus(), err
 	}
@@ -421,6 +672,139 @@ func (s *ProxyService) SetSecondaryProxy(rawURL string) (ProxyStatus, error) {
 	s.mu.Unlock()
 	if s.bus != nil {
 		s.bus.Emit("proxy:state", st)
+		s.bus.Emit("prefs:updated", s.prefsSnapshot())
 	}
 	return st, nil
+}
+
+// GetSecondaryProxyRules returns saved host-specific secondary proxy rules.
+func (s *ProxyService) GetSecondaryProxyRules() []model.SecondaryProxyRule {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.prefs == nil || s.prefs.SecondaryProxyRules == nil {
+		return []model.SecondaryProxyRule{}
+	}
+	out := make([]model.SecondaryProxyRule, len(s.prefs.SecondaryProxyRules))
+	copy(out, s.prefs.SecondaryProxyRules)
+	return out
+}
+
+// SetSecondaryProxyRules validates, persists, and applies host-specific upstream proxies.
+func (s *ProxyService) SetSecondaryProxyRules(rules []model.SecondaryProxyRule) ([]model.SecondaryProxyRule, error) {
+	normalized := make([]model.SecondaryProxyRule, 0, len(rules))
+	enabled := 0
+	for _, rule := range rules {
+		rule.Name = strings.TrimSpace(rule.Name)
+		rule.Pattern = strings.TrimSpace(rule.Pattern)
+		rule.URL = strings.TrimSpace(rule.URL)
+		if rule.URL == "" {
+			continue
+		}
+		if err := s.checkSecondaryProxy(rule.URL); err != nil {
+			return s.GetSecondaryProxyRules(), err
+		}
+		if rule.ID == "" {
+			rule.ID = fmt.Sprintf("sp-%d-%d", timeNowMilli(), len(normalized))
+		}
+		if rule.Name == "" {
+			rule.Name = rule.Pattern
+			if rule.Name == "" {
+				rule.Name = "默认"
+			}
+		}
+		if rule.Enabled {
+			enabled++
+		}
+		normalized = append(normalized, rule)
+	}
+	if strings.TrimSpace(s.prefsSnapshot().SecondaryProxyURL) != "" {
+		enabled++
+	}
+	s.mu.Lock()
+	ent := s.entitlement
+	s.mu.Unlock()
+	if ent != nil {
+		if err := ent.CheckQuota(entitlement.QuotaSecondaryProxies, enabled); err != nil {
+			return s.GetSecondaryProxyRules(), err
+		}
+	}
+	if err := s.proxySrv.SetSecondaryProxyRules(normalized); err != nil {
+		return s.GetSecondaryProxyRules(), err
+	}
+	s.mu.Lock()
+	s.prefs.SecondaryProxyRules = normalized
+	if s.store != nil {
+		_ = s.store.SavePrefs(*s.prefs)
+	}
+	s.mu.Unlock()
+	if s.bus != nil {
+		s.bus.Emit("prefs:updated", s.prefsSnapshot())
+	}
+	return normalized, nil
+}
+
+func (s *ProxyService) checkSecondaryProxy(rawURL string) error {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return nil
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return err
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	s.mu.Lock()
+	ent := s.entitlement
+	s.mu.Unlock()
+	if ent == nil {
+		return nil
+	}
+	switch scheme {
+	case "http", "https":
+		return nil
+	case "socks5", "socks5h", "socks":
+		return ent.RequireFeature(entitlement.FeatureSecondaryProxyMulti)
+	default:
+		return fmt.Errorf("unsupported secondary proxy scheme: %s", scheme)
+	}
+}
+
+// ReapplySecondaryProxy applies the saved upstream proxy only when the current plan allows it.
+func (s *ProxyService) ReapplySecondaryProxy() {
+	s.mu.Lock()
+	raw := ""
+	var rules []model.SecondaryProxyRule
+	if s.prefs != nil {
+		raw = s.prefs.SecondaryProxyURL
+		rules = append(rules, s.prefs.SecondaryProxyRules...)
+	}
+	ent := s.entitlement
+	s.mu.Unlock()
+	if err := s.checkSecondaryProxy(raw); err != nil {
+		raw = ""
+	}
+	allowed := make([]model.SecondaryProxyRule, 0, len(rules))
+	enabled := 0
+	if strings.TrimSpace(raw) != "" {
+		enabled++
+	}
+	limit := -1
+	if ent != nil {
+		limit = ent.QuotaLimit(entitlement.QuotaSecondaryProxies)
+	}
+	for _, rule := range rules {
+		if err := s.checkSecondaryProxy(rule.URL); err != nil {
+			rule.Enabled = false
+		}
+		if rule.Enabled {
+			if limit >= 0 && enabled >= limit {
+				rule.Enabled = false
+			} else {
+				enabled++
+			}
+		}
+		allowed = append(allowed, rule)
+	}
+	_ = s.proxySrv.SetSecondaryProxy(raw)
+	_ = s.proxySrv.SetSecondaryProxyRules(allowed)
 }

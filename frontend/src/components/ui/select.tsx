@@ -231,13 +231,16 @@ export const SelectTrigger = React.forwardRef<HTMLDivElement, SelectTriggerProps
                 lineHeight: 1.4,
                 color: 'var(--text-primary)',
                 '&.Mui-selected': {
-                  backgroundColor: 'var(--bg-hover)',
+                  backgroundColor: 'var(--accent-soft)',
+                  color: 'var(--accent)',
                   '&:hover, &.Mui-focusVisible': {
                     backgroundColor: 'var(--accent)',
+                    color: '#1b1b1c',
                   },
                 },
                 '&:hover, &.Mui-focusVisible': {
                   backgroundColor: 'var(--accent)',
+                  color: '#1b1b1c',
                 },
               },
               ...(Array.isArray(option.sx) ? option.sx : option.sx ? [option.sx] : []),

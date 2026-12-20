@@ -6,10 +6,11 @@ import {
   ChevronDown,
   ChevronRight,
   Folder,
-  HelpCircle,
   Search,
 } from 'lucide-react';
 import { api } from '../../services/api';
+import { exportRewriteRule, parseRewriteImportPayload } from '../../lib/ruleIO';
+import { downloadText } from '../../store/workspaceStore';
 import { useAppStore } from '../../store/appStore';
 import {
   Button,
@@ -351,6 +352,7 @@ const MenuShortcut: React.FC<{ children: React.ReactNode }> = ({ children }) => 
 export const RewriteManagerModal: React.FC = () => {
   const open = useAppStore((s) => s.rewriteModalOpen);
   const close = useAppStore((s) => s.closeRewriteManager);
+  const ruleFormOpen = useAppStore((s) => s.rewriteRuleModalOpen);
   const config = useAppStore((s) => s.rewriteConfig);
   const setConfig = useAppStore((s) => s.setRewriteConfig);
   const openTypePicker = useAppStore((s) => s.openRewriteTypePicker);
@@ -500,51 +502,68 @@ export const RewriteManagerModal: React.FC = () => {
   };
 
   const handleExportRule = (rule: RewriteRule) => {
-    const blob = new Blob([JSON.stringify(rule, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${(rule.name || 'rewrite').replace(/[\\/:*?"<>|]/g, '_')}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadText(
+      JSON.stringify(exportRewriteRule(rule), null, 2),
+      `${(rule.name || 'rewrite').replace(/[\\/:*?"<>|]/g, '_')}.json`,
+      'application/json'
+    );
     showToast('已导出重写规则');
   };
 
   const handleImportFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const files = Array.from(e.target.files || []);
     e.target.value = '';
-    if (!file) return;
+    if (files.length === 0) return;
     try {
-      const parsed = JSON.parse(await file.text()) as
-        | RewriteRule
-        | RewriteRule[]
-        | { rules?: RewriteRule[] };
-      const list = Array.isArray(parsed)
-        ? parsed
-        : Array.isArray((parsed as { rules?: RewriteRule[] }).rules)
-          ? (parsed as { rules: RewriteRule[] }).rules
-          : (parsed as RewriteRule)?.url !== undefined
-            ? [parsed as RewriteRule]
-            : [];
-      if (list.length === 0) {
+      const chunks: RewriteRule[] = [];
+      for (const file of files) {
+        chunks.push(...parseRewriteImportPayload(JSON.parse(await file.text())));
+      }
+      if (chunks.length === 0) {
         showToast('未识别到有效的重写规则');
         return;
       }
       let latest = config;
-      for (const item of list) {
-        latest = await api.saveRewriteRule({ ...item, id: '' });
+      for (const item of chunks) {
+        latest = await api.saveRewriteRule({
+          ...item,
+          id: '',
+          folderId: item.folderId || undefined,
+        });
       }
       setConfig(latest);
-      showToast(`已导入 ${list.length} 条重写规则`);
+      showToast(`已导入 ${chunks.length} 条重写规则`);
     } catch (err: unknown) {
       showToast(`导入失败：${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
+  useEffect(() => {
+    if (!open || ruleFormOpen || typePickerOpen || creatingFolder || renamingFolderId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod || e.shiftKey || e.altKey) return;
+      if (e.key === 'i' || e.key === 'I') {
+        e.preventDefault();
+        importInputRef.current?.click();
+        return;
+      }
+      if ((e.key === 'e' || e.key === 'E') && selectedId) {
+        const rule = config.rules.find((r) => r.id === selectedId);
+        if (!rule) return;
+        e.preventDefault();
+        handleExportRule(rule);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [open, ruleFormOpen, typePickerOpen, creatingFolder, renamingFolderId, selectedId, config.rules]);
+
   const renderRuleRow = (rule: RewriteRule, indentPx: number) => {
     const configured = isRuleConfigured(rule);
     const active = config.globalEnabled && rule.isEnabled;
-    const isSelected = selectedId === rule.id;
     const matchText = rule.method ? `${rule.method} ${rule.url}` : rule.url;
     const actionLabel = configured ? ACTION_LABELS[rule.action.type] ?? '重写' : '无效配置';
     const siblings = siblingRules(rule);
@@ -555,30 +574,26 @@ export const RewriteManagerModal: React.FC = () => {
     const canMoveTo = config.folders.length > 0;
 
     return (
-      <ContextMenu key={rule.id}>
+      <ContextMenu
+        key={rule.id}
+        onOpenChange={(menuOpen) =>
+          setSelectedId((prev) => (menuOpen ? rule.id : prev === rule.id ? '' : prev))
+        }
+      >
         <ContextMenuTrigger asChild>
           <Box
-            onClick={() => setSelectedId(rule.id)}
             onDoubleClick={() => openRuleModal(structuredClone(rule))}
-            onContextMenu={() => setSelectedId(rule.id)}
-            sx={[
-              {
-                display: 'grid',
-                gridTemplateColumns: TABLE_GRID,
-                height: '28px',
-                alignItems: 'center',
-                cursor: 'pointer',
-                fontSize: 'var(--fs-base)',
-                boxSizing: 'border-box',
-                border: '1px solid transparent',
-              },
-              isSelected
-                ? {
-                    backgroundColor: 'color-mix(in srgb, var(--accent) 18%, transparent)',
-                    borderColor: 'var(--accent)',
-                  }
-                : { '&:hover': { backgroundColor: 'var(--bg-hover)' } },
-            ]}
+            sx={{
+              display: 'grid',
+              gridTemplateColumns: TABLE_GRID,
+              height: '32px',
+              alignItems: 'center',
+              cursor: 'pointer',
+              fontSize: 'var(--fs-base)',
+              boxSizing: 'border-box',
+              '&:hover': { backgroundColor: 'var(--bg-hover)' },
+              '&[data-state="open"]': { boxShadow: 'inset 0 0 0 1.5px var(--accent)' },
+            }}
           >
             {/* 名称 */}
             <Box
@@ -982,7 +997,7 @@ export const RewriteManagerModal: React.FC = () => {
                   sx={{
                     minHeight: '100%',
                     backgroundImage:
-                      'repeating-linear-gradient(to bottom, var(--bg-panel) 0px, var(--bg-panel) 28px, var(--bg-panel-alt) 28px, var(--bg-panel-alt) 56px)',
+                      'repeating-linear-gradient(to bottom, var(--bg-panel) 0px, var(--bg-panel) 32px, var(--bg-panel-alt) 32px, var(--bg-panel-alt) 64px)',
                     backgroundAttachment: 'local',
                   }}
                 >
@@ -1014,11 +1029,12 @@ export const RewriteManagerModal: React.FC = () => {
                             sx={{
                               display: 'grid',
                               gridTemplateColumns: TABLE_GRID,
-                              height: '28px',
+                              height: '32px',
                               alignItems: 'center',
                               cursor: 'pointer',
                               fontSize: 'var(--fs-base)',
                               '&:hover': { backgroundColor: 'var(--bg-hover)' },
+                              '&[data-state="open"]': { boxShadow: 'inset 0 0 0 1.5px var(--accent)' },
                             }}
                           >
                             <Box
@@ -1302,14 +1318,6 @@ export const RewriteManagerModal: React.FC = () => {
           }}
         >
           <Box sx={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              title="重写文档"
-              onClick={() => void api.openExternalURL('https://reqable.com/docs/capture/rewrite')}
-            >
-              <HelpCircle size={ICON_MD} />
-            </Button>
             <Button variant="secondary" size="sm" onClick={() => openTypePicker('')}>
               新建
             </Button>
@@ -1322,7 +1330,8 @@ export const RewriteManagerModal: React.FC = () => {
             <input
               ref={importInputRef}
               type="file"
-              accept=".json"
+              accept=".json,application/json,text/plain,*/*"
+              multiple
               style={{ display: 'none' }}
               onChange={(e) => void handleImportFiles(e)}
             />

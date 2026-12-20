@@ -10,28 +10,32 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Events } from '@wailsio/runtime';
 import {
   Check,
-  ClipboardPaste,
-  FileText,
-  Globe,
+  ChevronRight,
+  FileCode2,
   Pause,
   Pin,
   Play,
   Plus,
-  Radio,
-  Send,
+  Repeat2,
   Trash2,
   User,
   X,
 } from 'lucide-react';
+import { classifyClipboardImport } from './lib/clipboardImport';
+import { isBuiltinHeaderKey } from './lib/restHeaders';
 import { api } from './services/api';
-import { useAppStore } from './store/appStore';
+import { DEFAULT_RAW_HTTP_MESSAGE, useAppStore } from './store/appStore';
+import { formatBytes } from './components/atoms/Badges';
 import {
+  AskableGlyph,
   BellDotIcon,
+  BreakpointStatusIcon,
+  GatewayStatusIcon,
   GLYPH,
   HorizontalSplitIcon,
+  MirrorStatusIcon,
   PencilIcon,
-  AskableGlyph,
-  SparkleAddIcon,
+  TipsAndUpdatesIcon,
   VerticalSplitIcon,
 } from './components/atoms/AskableIcons';
 import { WorkbenchSidebar } from './components/devtools/WorkbenchSidebar';
@@ -41,30 +45,55 @@ import { TrafficInspector } from './components/devtools/TrafficInspector';
 import { RewriteManagerModal } from './components/devtools/RewriteManagerModal';
 import { RewriteRuleModal } from './components/devtools/RewriteRuleModal';
 import { RestView } from './components/devtools/RestView';
+import { RawHttpView } from './components/devtools/RawHttpView';
+import { WebSocketView } from './components/devtools/WebSocketView';
+import { GrpcView } from './components/devtools/GrpcView';
+import { ProtoEditorView } from './components/devtools/ProtoEditorView';
+import { CollectionView } from './components/devtools/CollectionView';
+import { EnvironmentTabView } from './components/devtools/EnvironmentTabView';
+import { ViewIpLookupModal } from './components/devtools/IpLookupModal';
 import {
   CertModal,
   CommandPaletteModal,
   CommunityModal,
   CustomizeQuickbarModal,
   EditReplayModal,
+  ReplayOptionsModal,
   KeyboardShortcutsModal,
   MCPClientsModal,
   AddBookmarkModal,
   BookmarkHostModal,
   NoteModal,
+  SaveApiModal,
+  SaveProtoModal,
+  CollectionUnsavedCloseModal,
+  EnvUnsavedCloseModal,
+  AutoHighlightModal,
   PortModal,
   QUICKBAR_ITEMS_CATALOG,
   SaveSearchModal,
   SettingsModal,
+  ViewCodegenModal,
+  ViewQrModal,
+  ViewUrlModal,
 } from './components/devtools/Modals';
+import { AccessTokenModal, ReportInboxModal, ReverseProxyModal } from './components/devtools/FeatureModals';
+import { AccountModal } from './components/devtools/AccountModal';
+import { UpgradeModal } from './components/devtools/UpgradeModal';
+import { CompareModal } from './components/devtools/CompareModal';
 import {
   EnvironmentMenuButton,
   NotificationPopover,
   TrafficPreviewGrid,
 } from './components/devtools/WorkbenchPopups';
+import { BreakpointManagerModal } from './components/devtools/BreakpointModals';
+import { GatewayManagerModal } from './components/devtools/GatewayModals';
+import { MirrorManagerModal } from './components/devtools/MirrorModals';
+import { SSLProxyManagerModal } from './components/devtools/SSLProxyModals';
 import { InterceptionModal } from './components/devtools/InterceptionModal';
 import { ToolboxModal } from './components/devtools/ToolboxModal';
-import { InfoModal, ScriptModal } from './components/devtools/UtilityModals';
+import { normalizeToolId } from './components/devtools/toolbox/toolCatalog';
+import { InfoModal, ScriptManagerModal, ScriptModal } from './components/devtools/UtilityModals';
 import { WorkspaceSidebarPanels } from './components/devtools/WorkspaceSidebarPanels';
 import { downloadText, useWorkspaceStore } from './store/workspaceStore';
 import {
@@ -81,8 +110,37 @@ import {
   TooltipContent,
   TooltipProvider,
   TooltipTrigger,
-  Scrollbar,
 } from './components/ui';
+
+/** Status-bar tips — scoped by workspace tab so REST/collection never show capture copy. */
+const STATUS_TIPS = {
+  capture: [
+    '调试列表的搜索条件可以保存为预设，方便下次使用。',
+    '双击流量记录可快速重发请求。',
+    '右键流量记录可添加高亮、断点或重写规则。',
+  ],
+  rest: [
+    '按 ⌘S 可将当前请求保存到集合。',
+    '开启「跟随调试」后，发送会走调试代理。',
+    '可在「脚本」中用 Python 修改请求和响应。',
+    '点击地址栏可展开编辑，右侧图标会在编辑时隐藏。',
+  ],
+  websocket: [
+    '连接成功后可在「发送」面板编写并推送消息。',
+    '开启「跟随调试」后，WebSocket 握手会走调试代理。',
+    '按 ⌘S 可将当前 Socket 保存到集合。',
+  ],
+  grpc: [
+    '在「定义」中导入 Proto 后，可从「选择方法」挑选 RPC。',
+    '「元数据」对应 gRPC metadata（类似请求头）。',
+    '按 ⌘S 可将当前 gRPC 请求保存到集合。',
+  ],
+  collection: [
+    '集合目录可配置共享参数、请求头与脚本。',
+    '点击目录中的 API 可打开独立编辑标签。',
+    '目录级授权会作为子请求的默认鉴权。',
+  ],
+} as const;
 
 export function App() {
   const init = useAppStore((s) => s.init);
@@ -92,6 +150,9 @@ export function App() {
   const activeTabId = useAppStore((s) => s.activeTabId);
   const setActiveTab = useAppStore((s) => s.setActiveTab);
   const openNewRestTab = useAppStore((s) => s.openNewRestTab);
+  const openNewProtoTab = useAppStore((s) => s.openNewProtoTab);
+  const migrateLiveToNewSession = useAppStore((s) => s.migrateLiveToNewSession);
+  const activateSession = useAppStore((s) => s.activateSession);
   const closeTab = useAppStore((s) => s.closeTab);
 
   const proxyStatus = useAppStore((s) => s.proxyStatus);
@@ -100,6 +161,8 @@ export function App() {
   const filteredCount = useAppStore((s) => s.filteredCount);
   const selectedIds = useAppStore((s) => s.selectedIds);
   const inspectorOpen = useAppStore((s) => s.inspectorOpen);
+  const inspectorMaximized = useAppStore((s) => s.inspectorMaximized);
+  const setInspectorMaximized = useAppStore((s) => s.setInspectorMaximized);
   const zenMode = useAppStore((s) => s.zenMode);
   const toggleZenMode = useAppStore((s) => s.toggleZenMode);
   const setCommandPaletteOpen = useAppStore((s) => s.setCommandPaletteOpen);
@@ -115,12 +178,16 @@ export function App() {
   const setCommunityModalOpen = useAppStore((s) => s.setCommunityModalOpen);
   const setShortcutsModalOpen = useAppStore((s) => s.setShortcutsModalOpen);
   const updateAvailable = useAppStore((s) => s.updateAvailable);
+  const updateDownload = useAppStore((s) => s.updateDownload);
   const quickbarToggles = useAppStore((s) => s.quickbarToggles);
   const toggleQuickbarFeature = useAppStore((s) => s.toggleQuickbarFeature);
   const interceptionConfig = useAppStore((s) => s.interceptionConfig);
   const saveInterceptionConfig = useAppStore((s) => s.saveInterceptionConfig);
   const pendingBreakpoints = useAppStore((s) => s.pendingBreakpoints);
   const setInterceptionModalTab = useAppStore((s) => s.setInterceptionModalTab);
+  const openBreakpointManager = useAppStore((s) => s.openBreakpointManager);
+  const openGatewayManager = useAppStore((s) => s.openGatewayManager);
+  const openMirrorManager = useAppStore((s) => s.openMirrorManager);
   const setDisplayHost = useAppStore((s) => s.setDisplayHost);
   const rewriteConfig = useAppStore((s) => s.rewriteConfig);
   const toast = useAppStore((s) => s.toast);
@@ -133,6 +200,8 @@ export function App() {
   const openRewriteManager = useAppStore((s) => s.openRewriteManager);
   const setCAModalOpen = useAppStore((s) => s.setCAModalOpen);
   const setSettingsModalOpen = useAppStore((s) => s.setSettingsModalOpen);
+  const setAccountModalOpen = useAppStore((s) => s.setAccountModalOpen);
+  const authState = useAppStore((s) => s.authState);
   const toggleWorkbenchVisible = useAppStore((s) => s.toggleWorkbenchVisible);
   const toggleSplitDirection = useAppStore((s) => s.toggleSplitDirection);
   const showToast = useAppStore((s) => s.showToast);
@@ -140,7 +209,12 @@ export function App() {
   const [ipMenuOpen, setIpMenuOpen] = useState(false);
   const [localIPs, setLocalIPs] = useState<string[]>([]);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
-  const lastToastRef = useRef('');
+  const [plusSpecOpen, setPlusSpecOpen] = useState(false);
+  const [statusTipIndex, setStatusTipIndex] = useState(0);
+  const lastToastRef = useRef<{ message: string; variant: 'default' | 'error' }>({
+    message: '',
+    variant: 'default',
+  });
   if (toast) lastToastRef.current = toast;
 
   useEffect(() => {
@@ -190,6 +264,23 @@ export function App() {
       } else if (e.key === 'F12') {
         e.preventDefault();
         void toggleSystemProxy();
+      } else if (e.key === 'F1' || e.key === 'F2' || e.key === 'F3' || e.key === 'F4' || e.key === 'F5' || e.key === 'F6') {
+        e.preventDefault();
+        const navMap: Record<string, 'capture' | 'collections' | 'environments' | 'history' | 'mobile' | 'tools'> = {
+          F1: 'capture',
+          F2: 'collections',
+          F3: 'environments',
+          F4: 'history',
+          F5: 'mobile',
+          F6: 'tools',
+        };
+        const target = navMap[e.key];
+        if (target) {
+          const st = useAppStore.getState();
+          st.setActiveNav(target);
+          if (target === 'capture') st.setActiveTab('capture');
+          if (!st.prefs.workbenchVisible) void st.toggleWorkbenchVisible();
+        }
       }
     };
     window.addEventListener('keydown', onGlobalKey);
@@ -249,7 +340,9 @@ export function App() {
           const commands = await api.proxyCommands(proxyURL, st.proxyStatus.caPath);
           showInfo(title, commands.flatMap((cmd) => [`【${cmd.name}】`, cmd.command]));
         };
-        const openTool = (toolId: string) => ws.openToolbox(toolId);
+        const openTool = (toolId: string) => {
+          void api.openToolWindow(normalizeToolId(toolId));
+        };
         const setInterception = async (patch: Partial<typeof st.interceptionConfig>) => {
           await st.saveInterceptionConfig({ ...st.interceptionConfig, ...patch });
           st.showToast('调试规则已更新并即时生效');
@@ -280,9 +373,18 @@ export function App() {
         };
 
         switch (id) {
-          case 'app.checkUpdate':
-            await api.openExternalURL('https://reqable.com/download');
+          case 'app.checkUpdate': {
+            const info = await api.checkUpdate();
+            const lines = [info.message];
+            if (info.latest) lines.push(`最新版本：${info.latest}`);
+            if (info.sha256) lines.push(`SHA-256：${info.sha256}`);
+            showInfo('检查更新', lines);
+            if (info.updateAvailable === 'true') {
+              useAppStore.setState({ updateAvailable: true, updateDownload: info.download || '' });
+              if (info.download) await api.openExternalURL(info.download);
+            }
             break;
+          }
           case 'app.preferences':
             st.setSettingsModalOpen(true);
             break;
@@ -290,14 +392,34 @@ export function App() {
             st.openNewRestTab();
             break;
           case 'file.newHttpRaw':
-            st.openNewRestTab({ title: 'HTTP 报文', method: 'POST', url: 'https://httpbin.org/post', body: '{\n  "hello": "world"\n}' });
+            st.openNewRestTab({
+              method: 'GET',
+              url: '',
+              apiKind: 'raw',
+              bodyType: 'raw',
+              body: DEFAULT_RAW_HTTP_MESSAGE,
+            });
             break;
           case 'file.newWebSocket':
-            st.openNewRestTab({ title: 'WebSocket', method: 'GET', url: 'wss://echo.websocket.org' });
+            st.openNewRestTab({
+              method: 'GET',
+              url: '',
+              apiKind: 'websocket',
+              bodyType: 'text',
+              body: '',
+              proxyMode: 'none',
+              wsPingIntervalSec: 30,
+            });
             break;
           case 'file.newGrpc':
-            st.openNewRestTab({ title: 'gRPC', method: 'POST', url: 'https://localhost:50051', body: '{\n  "message": "hello"\n}' });
-            showInfo('gRPC 请求', ['已创建 gRPC 请求草稿。', '当前版本使用 HTTP/2 兼容模式发送；完整 Protobuf 反射需先导入服务描述文件。']);
+            st.openNewRestTab({
+              method: 'POST',
+              url: '',
+              apiKind: 'grpc',
+              bodyType: 'json',
+              body: '{}',
+              proxyMode: 'none',
+            });
             break;
           case 'file.openFile':
             importSessionFile();
@@ -342,9 +464,16 @@ export function App() {
           case 'tools.proxyTerminal':
             await api.openTerminal(proxyURL, st.proxyStatus.caPath);
             break;
-          case 'tools.scriptEnv':
-            ws.openScriptModal();
+          case 'tools.scriptEnv': {
+            const env = await api.scriptEnvironment();
+            showInfo('脚本环境', [
+              env.available ? 'Python 可用' : 'Python 不可用',
+              env.pythonPath ? `路径：${env.pythonPath}` : '未找到 Python',
+              env.version || env.message,
+              env.message,
+            ]);
             break;
+          }
           case 'tools.mcp':
             st.setMcpModalOpen(true);
             break;
@@ -352,13 +481,20 @@ export function App() {
             await showCommands('cURL 选项');
             break;
           case 'tools.grpc':
-            showInfo('gRPC', ['调试代理已支持 gRPC 流量识别与协议列分类。', '使用「文件 → 新建 gRPC」创建请求草稿，请求体会按 HTTP/2 兼容模式发送。']);
+            st.openNewRestTab({
+              method: 'POST',
+              url: '',
+              apiKind: 'grpc',
+              bodyType: 'json',
+              body: '{}',
+              proxyMode: 'none',
+            });
             break;
           case 'tools.protobuf':
-            showInfo('Protobuf', ['当前抓包列表会按 application/grpc 分类 gRPC 流量。', '动态 .proto 解析需导入服务描述文件后生成消息结构。']);
+            st.openNewProtoTab();
             break;
           case 'tools.accessToken':
-            showInfo('访问令牌', ['访问令牌用于保护 MCP 与本地 API 服务。', '可在设置中配置；令牌不会写入抓包记录。']);
+            st.setAccessTokenOpen(true);
             break;
           case 'tools.timestamp':
           case 'tools.uuid':
@@ -417,7 +553,7 @@ export function App() {
             await st.toggleProxy();
             break;
           case 'debug.sslProxy':
-            await setInterception({ sslProxyingEnabled: !st.interceptionConfig.sslProxyingEnabled });
+            st.openSSLProxyManager();
             break;
           case 'debug.mirror.enable':
             await setInterception({ mirrorEnabled: !st.interceptionConfig.mirrorEnabled });
@@ -441,26 +577,45 @@ export function App() {
             await setInterception({ incognitoMode: !st.interceptionConfig.incognitoMode });
             break;
           case 'debug.mirror.add':
-          case 'debug.mirror.manage':
-          case 'debug.reverseProxy.enable':
+            st.openMirrorCreate();
+            break;
           case 'debug.reverseProxy.add':
           case 'debug.reverseProxy.manage':
-            st.setInterceptionModalTab('mirror');
+            st.setReverseProxyModalOpen(true);
             break;
+          case 'debug.mirror.manage':
+            st.openMirrorManager();
+            break;
+          case 'debug.reverseProxy.enable': {
+            const next = !st.prefs.reverseProxyEnabled;
+            await api.setReverseProxyEnabled(next);
+            const prefs = await api.getPrefs();
+            useAppStore.setState({ prefs });
+            st.showToast(next ? '已启用反向代理' : '已关闭反向代理');
+            break;
+          }
           case 'debug.gateway.add':
-          case 'debug.gateway.manage':
-          case 'debug.accessControl.enable':
           case 'debug.accessControl.add':
+            st.openGatewayTypePicker();
+            break;
+          case 'debug.gateway.manage':
           case 'debug.accessControl.manage':
-            st.setInterceptionModalTab('gateway');
+            st.openGatewayManager();
+            break;
+          case 'debug.accessControl.enable':
+            await setInterception({ gatewayEnabled: !st.interceptionConfig.gatewayEnabled });
             break;
           case 'debug.breakpoint.add':
+            st.openBreakpointCreate();
+            break;
           case 'debug.breakpoint.manage':
-            st.setInterceptionModalTab('breakpoint');
+            st.openBreakpointManager();
             break;
           case 'debug.script.add':
-          case 'debug.script.manage':
             ws.openScriptModal();
+            break;
+          case 'debug.script.manage':
+            ws.setScriptManagerOpen(true);
             break;
           case 'debug.rewrite.enable':
             await st.toggleGlobalRewrite();
@@ -475,26 +630,56 @@ export function App() {
           case 'debug.throttling.manage':
             st.setInterceptionModalTab('throttle');
             break;
-          case 'debug.reportServer.enable':
-          case 'debug.reportServer.add':
-          case 'debug.reportServer.manage': {
+          case 'debug.reportServer.enable': {
             const status = ws.reportStatus.running
               ? await api.stopReportServer()
               : await api.startReportServer(9091);
             ws.setReportStatus(status);
-            showInfo('报告服务器', [`状态：${status.running ? '运行中' : '已停止'}`, `地址：http://${status.addr}/report`, '客户端可向该地址 POST JSON 报告。']);
+            st.showToast(status.running ? `报告服务器已启动 (${status.addr})` : '报告服务器已停止');
+            break;
+          }
+          case 'debug.reportServer.add':
+          case 'debug.reportServer.manage': {
+            if (!ws.reportStatus.running) {
+              const status = await api.startReportServer(9091);
+              ws.setReportStatus(status);
+            }
+            st.setReportInboxOpen(true);
             break;
           }
           case 'debug.device.qrcode':
-          case 'debug.device.discovery':
-          case 'debug.device.collab':
             st.setActiveNav('mobile');
             if (!st.prefs.workbenchVisible) await st.toggleWorkbenchVisible();
+            st.setDeviceQrModalOpen(true);
             break;
-          case 'debug.dnsCache':
-            await api.flushDNSCache();
-            st.showToast('系统 DNS 缓存已刷新');
+          case 'debug.device.discovery': {
+            const next = !st.prefs.deviceDiscovery;
+            try {
+              const prefs = await api.setDeviceDiscovery(next);
+              useAppStore.setState({ prefs });
+              st.showToast(next ? '已开启设备发现' : '已关闭设备发现');
+            } catch (err: any) {
+              st.showToast(err?.message ?? '无法切换设备发现');
+            }
             break;
+          }
+          case 'debug.device.collab': {
+            const next = !st.prefs.deviceCollab;
+            try {
+              const prefs = await api.setDeviceCollab(next);
+              useAppStore.setState({ prefs });
+              st.showToast(next ? '已开启协同控制' : '已关闭协同控制');
+            } catch (err: any) {
+              st.showToast(err?.message ?? '无法切换协同控制');
+            }
+            break;
+          }
+          case 'debug.dnsCache': {
+            const nextDisabled = !st.interceptionConfig.dnsCacheDisabled;
+            await setInterception({ dnsCacheDisabled: nextDisabled });
+            st.showToast(nextDisabled ? '已关闭 DNS 缓存' : '已开启 DNS 缓存');
+            break;
+          }
 
           case 'proxy.systemProxy':
             await st.toggleSystemProxy();
@@ -558,7 +743,7 @@ export function App() {
           case 'cert.export.p12': {
             const format = id.split('.').pop() || 'crt';
             const cert = await api.exportCAData(format);
-            downloadText(cert.content, cert.fileName, cert.mimeType);
+            downloadText(cert.content, cert.fileName, cert.mimeType, Boolean(cert.isBase64));
             st.showToast(`已导出 ${cert.fileName}`);
             break;
           }
@@ -569,28 +754,33 @@ export function App() {
           }
 
           case 'help.account':
-            st.setSettingsModalOpen(true);
+            st.setAccountModalOpen(true);
             break;
           case 'help.shortcuts':
             st.setShortcutsModalOpen(true);
             break;
-          case 'help.website':
-            await api.openExternalURL('https://reqable.com');
-            break;
           case 'help.docs':
-            await api.openExternalURL('https://reqable.com/docs');
+            showInfo('Askable 使用文档', [
+              '1. 抓包调试：点击右上角「启动」代理后，可配置系统代理、浏览器或手机端安装 CA 证书。',
+              '2. 规则拦截：支持 SSL Proxying、Rewrite 重写、Breakpoint 断点、Mirror 镜像、Gateway 网关与 Python 脚本。',
+              '3. 接口测试：支持 REST、WebSocket、gRPC、Raw HTTP 多标签调试与环境/集合管理。',
+              '4. 快捷操作：Cmd+K 打开命令面板，Cmd+? 查看全部键盘快捷键。',
+            ]);
+            break;
+          case 'help.website':
+            await api.openExternalURL('https://askable.com');
             break;
           case 'help.github':
-            await api.openExternalURL('https://github.com/reqable/reqable-app');
+            await api.openExternalURL('https://github.com/askable/askable');
             break;
           case 'help.feedback':
-            await api.openExternalURL('https://github.com/reqable/reqable-app/issues');
+            await api.openExternalURL('https://github.com/askable/askable/issues');
             break;
           case 'help.terms':
-            await api.openExternalURL('https://reqable.com/terms');
+            await api.openExternalURL('https://askable.com/terms');
             break;
           case 'help.changelog':
-            await api.openExternalURL('https://reqable.com/docs/changelogs/macos');
+            await api.openExternalURL('https://askable.com/docs/changelogs/macos');
             break;
           case 'help.recovery': {
             const count = await api.recoverSession();
@@ -617,6 +807,101 @@ export function App() {
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
   const activeRulesCount = rewriteConfig.rules.filter((r) => r.isEnabled).length;
+  const statusTipKind =
+    activeTab.kind === 'rest' ? 'rest' : activeTab.kind === 'collection' ? 'collection' : 'capture';
+
+  useEffect(() => {
+    setStatusTipIndex(0);
+    const id = window.setInterval(() => setStatusTipIndex((i) => i + 1), 12000);
+    return () => window.clearInterval(id);
+  }, [statusTipKind]);
+
+  const statusBarCenter = (() => {
+    if (activeTab.kind === 'capture' || activeTab.kind === 'favorites' || activeTab.kind === 'session') {
+      // Traffic views: prefer live count; fall back to capture tip when empty & idle.
+      if (totalCount > 0 || selectedIds.length > 0) {
+        return (
+          <>
+            {filteredCount !== totalCount ? `共 ${filteredCount}/${totalCount} 项` : `共 ${totalCount} 项`}
+            {selectedIds.length > 0 ? `（选择 ${selectedIds.length} 项）` : ''}
+          </>
+        );
+      }
+      const tips = STATUS_TIPS.capture;
+      const tip = tips[statusTipIndex % tips.length];
+      return (
+        <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', maxWidth: '100%' }}>
+          <TipsAndUpdatesIcon size={14} style={{ flexShrink: 0, opacity: 0.85 }} />
+          <Box component="span" sx={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {tip}
+          </Box>
+        </Box>
+      );
+    }
+
+    if (activeTab.kind === 'rest') {
+      if (activeTab.apiKind !== 'websocket' && activeTab.apiKind !== 'grpc') {
+        if (activeTab.loading) return '正在发送请求…';
+        if (activeTab.response) {
+          if (activeTab.response.error) {
+            return (
+              <Box component="span" sx={{ color: 'var(--status-5xx)' }}>
+                {activeTab.response.error}
+              </Box>
+            );
+          }
+          return `${activeTab.response.statusCode} ${activeTab.response.statusText} · ${Math.round(activeTab.response.durationMs)} ms · ${formatBytes(activeTab.response.sizeBytes)}`;
+        }
+      }
+      // Official: follow-debug on → fixed status copy (not rotating tips).
+      if (activeTab.followDebug === true) {
+        return (
+          <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', maxWidth: '100%' }}>
+            <AskableGlyph code={GLYPH.INFO_CIRCLE} size={14} sx={{ flexShrink: 0, opacity: 0.85 }} />
+            <Box component="span" sx={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+              跟随调试模式：API流量将被拦截
+            </Box>
+          </Box>
+        );
+      }
+      const tips =
+        activeTab.apiKind === 'websocket'
+          ? STATUS_TIPS.websocket
+          : activeTab.apiKind === 'grpc'
+            ? STATUS_TIPS.grpc
+            : STATUS_TIPS.rest;
+      const tip = tips[statusTipIndex % tips.length];
+      return (
+        <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', maxWidth: '100%' }}>
+          <TipsAndUpdatesIcon size={14} style={{ flexShrink: 0, opacity: 0.85 }} />
+          <Box component="span" sx={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {tip}
+          </Box>
+        </Box>
+      );
+    }
+
+    if (activeTab.kind === 'proto') {
+      if (activeTab.dirty) return '规范文件有未保存的更改';
+      return activeTab.folder ? `${activeTab.folder} / ${activeTab.title}` : activeTab.title;
+    }
+
+    if (activeTab.kind === 'collection') {
+      if (activeTab.dirty) return '集合配置有未保存的更改';
+      const tips = STATUS_TIPS.collection;
+      const tip = tips[statusTipIndex % tips.length];
+      return (
+        <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: '0.375rem', maxWidth: '100%' }}>
+          <TipsAndUpdatesIcon size={14} style={{ flexShrink: 0, opacity: 0.85 }} />
+          <Box component="span" sx={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {tip}
+          </Box>
+        </Box>
+      );
+    }
+
+    return null;
+  })();
 
   const openIpMenu = async () => {
     if (ipMenuOpen) {
@@ -631,29 +916,55 @@ export function App() {
   const handleImportFromClipboard = async () => {
     setPlusMenuOpen(false);
     try {
-      const txt = (await navigator.clipboard.readText()).trim();
-      if (!txt) {
-        showToast('剪贴板为空');
+      const imported = classifyClipboardImport(await api.readClipboardText());
+      if (imported.kind === 'empty') {
+        openNewRestTab();
         return;
       }
-      if (txt.toLowerCase().startsWith('curl ')) {
-        const urlMatch = txt.match(/https?:\/\/[^\s'"]+/);
-        const methodMatch = txt.match(/-X\s+([A-Z]+)/i);
+      if (imported.kind === 'unrecognized') {
+        showToast('剪贴板里什么也没有');
+        return;
+      }
+      if (imported.kind === 'websocket') {
         openNewRestTab({
-          method: methodMatch ? methodMatch[1].toUpperCase() : 'GET',
-          url: urlMatch ? urlMatch[0] : 'https://',
-          title: urlMatch ? new URL(urlMatch[0]).host : 'cURL 导入',
+          method: 'GET',
+          url: imported.url,
+          title: imported.title,
+          apiKind: 'websocket',
+          bodyType: 'text',
+          body: '',
+          proxyMode: 'none',
+          wsPingIntervalSec: 30,
+          dirty: true,
         });
-        showToast('已从剪贴板导入 cURL 请求');
         return;
       }
-      if (/^https?:\/\//i.test(txt)) {
-        openNewRestTab({ method: 'GET', url: txt, title: new URL(txt).host });
-        showToast('已从剪贴板打开 URL');
+      if (imported.kind === 'raw') {
+        openNewRestTab({
+          method: imported.method,
+          url: imported.url,
+          title: imported.title,
+          apiKind: 'raw',
+          bodyType: 'raw',
+          body: imported.body,
+          dirty: true,
+        });
         return;
       }
-      openNewRestTab({ method: 'POST', url: 'https://', body: txt, title: '剪贴板导入' });
-      showToast('已将剪贴板文本填入新请求体');
+      const hasImportedBuiltin = Boolean(
+        imported.headers?.some((h) => isBuiltinHeaderKey(h.key))
+      );
+      openNewRestTab({
+        method: imported.method,
+        url: imported.url,
+        title: imported.title,
+        headers: imported.headers,
+        hideDisabledHeaders: hasImportedBuiltin ? false : undefined,
+        body: imported.body,
+        bodyType: imported.bodyType,
+        reqSubTab: imported.reqSubTab,
+        dirty: true,
+      });
     } catch {
       showToast('无法读取剪贴板，请手动创建请求');
     }
@@ -720,17 +1031,28 @@ export function App() {
 
     scheduleSync();
 
+    const dragNodes = Array.from(document.querySelectorAll('.askable-drag'));
     const ro = new ResizeObserver(() => scheduleSync());
     ro.observe(document.documentElement);
-    document.querySelectorAll('.askable-drag').forEach((el) => ro.observe(el));
+    dragNodes.forEach((el) => ro.observe(el));
 
-    const mo = new MutationObserver(() => scheduleSync());
-    mo.observe(document.body, {
+    // Only watch direct children of body (dialog/menu portals) and drag regions,
+    // avoiding subtree observations over large virtualized traffic/sidebar trees.
+    const bodyObserver = new MutationObserver(() => scheduleSync());
+    bodyObserver.observe(document.body, {
       childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ['class', 'style', 'hidden'],
+      subtree: false,
     });
+
+    const dragObserver = new MutationObserver(() => scheduleSync());
+    dragNodes.forEach((el) =>
+      dragObserver.observe(el, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['class', 'style', 'hidden'],
+      })
+    );
 
     window.addEventListener('resize', scheduleSync);
     return () => {
@@ -738,7 +1060,8 @@ export function App() {
         window.cancelAnimationFrame(rafId);
       }
       ro.disconnect();
-      mo.disconnect();
+      bodyObserver.disconnect();
+      dragObserver.disconnect();
       window.removeEventListener('resize', scheduleSync);
     };
   }, [ipMenuOpen, plusMenuOpen, zenMode, prefs.workbenchVisible, localIPs, quickbarItems, proxyStatus.host, proxyStatus.port]);
@@ -760,7 +1083,7 @@ export function App() {
           <Box sx={{ display: 'flex', width: '40px', flexShrink: 0, flexDirection: 'column', alignItems: 'center', justifyContent: 'space-between', backgroundColor: 'var(--bg-chrome)', pb: '0.75rem', pt: '0.375rem' }}>
             <MuiTabs
               orientation="vertical"
-              value={activeNav}
+              value={prefs.workbenchVisible ? activeNav : false}
               onChange={(_, next: string) => {
                 setActiveNav(next as typeof activeNav);
                 if (next === 'capture') setActiveTab('capture');
@@ -769,6 +1092,7 @@ export function App() {
               slotProps={{
                 indicator: {
                   sx: {
+                    display: prefs.workbenchVisible ? 'block' : 'none',
                     left: 0,
                     right: 'auto',
                     width: 2,
@@ -796,12 +1120,12 @@ export function App() {
               }}
             >
               {RAIL_NAV_ITEMS.map((item) => (
-                <MuiTab
+                <RailNavTab
                   key={item.id}
                   value={item.id}
+                  tooltip={item.tooltip}
                   disableRipple
                   aria-label={item.tooltip}
-                  title={item.tooltip}
                   icon={<AskableGlyph code={item.glyph} size={ICON_LG} />}
                   sx={{
                     minWidth: 40,
@@ -827,13 +1151,45 @@ export function App() {
                 <TooltipTrigger asChild>
                   <ButtonBase
                     type="button"
-                    onClick={() => setSettingsModalOpen(true)}
-                    sx={{ display: 'inline-flex', height: '24px', width: '24px', cursor: 'pointer', alignItems: 'center', justifyContent: 'center', borderRadius: '9999px', backgroundColor: '#525255', color: '#d2d2d5', '&:hover': { filter: 'brightness(110%)' } }}
+                    onClick={() => setAccountModalOpen(true)}
+                    sx={{
+                      display: 'inline-flex',
+                      height: '24px',
+                      width: '24px',
+                      cursor: 'pointer',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      borderRadius: '9999px',
+                      overflow: 'hidden',
+                      backgroundColor: authState.authenticated ? 'var(--accent)' : '#525255',
+                      color: '#ffffff',
+                      fontSize: '11px',
+                      fontWeight: 700,
+                      '&:hover': { filter: 'brightness(110%)' },
+                    }}
                   >
-                    <User size={ICON_SM} />
+                    {authState.authenticated && authState.user?.picture ? (
+                      <Box
+                        component="img"
+                        src={authState.user.picture}
+                        alt={authState.user.name || '账户'}
+                        sx={{ width: '100%', height: '100%', objectFit: 'cover' }}
+                      />
+                    ) : authState.authenticated && authState.user ? (
+                      (authState.user.name || authState.user.preferredUsername || authState.user.email || authState.user.subject || 'U')
+                        .trim()
+                        .charAt(0)
+                        .toUpperCase()
+                    ) : (
+                      <User size={ICON_SM} />
+                    )}
                   </ButtonBase>
                 </TooltipTrigger>
-                <TooltipContent side="right">账户</TooltipContent>
+                <TooltipContent side="right">
+                  {authState.authenticated && authState.user
+                    ? `账户 · ${authState.user.name || authState.user.preferredUsername || authState.user.email || authState.user.subject}`
+                    : '账户（未登录）'}
+                </TooltipContent>
               </Tooltip>
               <RailButton active={false} tooltip="设置 (⌘,)" onClick={() => setSettingsModalOpen(true)}>
                 <AskableGlyph code={GLYPH.SETTINGS_GEAR} size={ICON_LG} />
@@ -1006,8 +1362,264 @@ export function App() {
                             </Tooltip>
                           )}
 
+                          {/* Official order: 镜像 → 网关 → 断点; click disables when enabled. */}
+                          {(quickbarItems.includes('mirror') ||
+                            interceptionConfig.mirrorEnabled) && (
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <IconButton
+                                  type="button"
+                                  onClick={() => {
+                                    if (interceptionConfig.mirrorEnabled) {
+                                      void saveInterceptionConfig({
+                                        ...interceptionConfig,
+                                        mirrorEnabled: false,
+                                      });
+                                      showToast('已关闭镜像');
+                                      return;
+                                    }
+                                    void saveInterceptionConfig({
+                                      ...interceptionConfig,
+                                      mirrorEnabled: true,
+                                    });
+                                    showToast('已启用镜像');
+                                  }}
+                                  onContextMenu={(e) => {
+                                    e.stopPropagation();
+                                    e.preventDefault();
+                                    openMirrorManager();
+                                  }}
+                                  sx={[
+                                    {
+                                      display: 'inline-flex',
+                                      height: '24px',
+                                      width: '24px',
+                                      cursor: 'pointer',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      borderRadius: '50%',
+                                      '&:hover': { backgroundColor: 'var(--bg-hover)' },
+                                    },
+                                    interceptionConfig.mirrorEnabled
+                                      ? { color: 'var(--askable-green)' }
+                                      : {
+                                          color: 'var(--text-secondary)',
+                                          '&:hover': { color: 'var(--text-primary)' },
+                                        },
+                                  ]}
+                                >
+                                  <MirrorStatusIcon size={15} />
+                                </IconButton>
+                              </TooltipTrigger>
+                              <TooltipContent>
+                                {interceptionConfig.mirrorEnabled ? '镜像已启用 (⇧⌘M)' : '镜像 (⇧⌘M)'}
+                              </TooltipContent>
+                            </Tooltip>
+                          )}
+
+                          {(quickbarItems.includes('reverse') || prefs.reverseProxyEnabled) && (
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <IconButton
+                                  type="button"
+                                  onClick={() => useAppStore.getState().setReverseProxyModalOpen(true)}
+                                  onContextMenu={(e) => {
+                                    e.stopPropagation();
+                                    e.preventDefault();
+                                    useAppStore.getState().setReverseProxyModalOpen(true);
+                                  }}
+                                  sx={[
+                                    {
+                                      display: 'inline-flex',
+                                      height: '24px',
+                                      width: '24px',
+                                      cursor: 'pointer',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      borderRadius: '50%',
+                                    },
+                                    prefs.reverseProxyEnabled
+                                      ? { color: 'var(--askable-green)' }
+                                      : { color: 'var(--text-secondary)' },
+                                  ]}
+                                >
+                                  <Repeat2 size={15} />
+                                </IconButton>
+                              </TooltipTrigger>
+                              <TooltipContent>
+                                {prefs.reverseProxyEnabled ? '反向代理已启用' : '反向代理'}
+                              </TooltipContent>
+                            </Tooltip>
+                          )}
+
+                          {(quickbarItems.includes('gateway') ||
+                            quickbarItems.includes('acl') ||
+                            interceptionConfig.gatewayEnabled) && (
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <IconButton
+                                  type="button"
+                                  onClick={() => {
+                                    if (interceptionConfig.gatewayEnabled) {
+                                      void saveInterceptionConfig({
+                                        ...interceptionConfig,
+                                        gatewayEnabled: false,
+                                      });
+                                      showToast('已关闭网关');
+                                      return;
+                                    }
+                                    void saveInterceptionConfig({
+                                      ...interceptionConfig,
+                                      gatewayEnabled: true,
+                                    });
+                                    showToast('已启用网关');
+                                  }}
+                                  onContextMenu={(e) => {
+                                    e.stopPropagation();
+                                    e.preventDefault();
+                                    openGatewayManager();
+                                  }}
+                                  sx={[
+                                    {
+                                      display: 'inline-flex',
+                                      height: '24px',
+                                      width: '24px',
+                                      cursor: 'pointer',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      borderRadius: '50%',
+                                      '&:hover': { backgroundColor: 'var(--bg-hover)' },
+                                    },
+                                    interceptionConfig.gatewayEnabled
+                                      ? { color: 'var(--askable-green)' }
+                                      : {
+                                          color: 'var(--text-secondary)',
+                                          '&:hover': { color: 'var(--text-primary)' },
+                                        },
+                                  ]}
+                                >
+                                  <GatewayStatusIcon size={15} />
+                                </IconButton>
+                              </TooltipTrigger>
+                              <TooltipContent>
+                                {interceptionConfig.gatewayEnabled ? '网关已启用 (⇧⌘G)' : '网关 (⇧⌘G)'}
+                              </TooltipContent>
+                            </Tooltip>
+                          )}
+
+                          {(quickbarItems.includes('breakpoint') || interceptionConfig.breakpointEnabled) && (
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <IconButton
+                                  type="button"
+                                  onClick={() => {
+                                    if (interceptionConfig.breakpointEnabled) {
+                                      void saveInterceptionConfig({
+                                        ...interceptionConfig,
+                                        breakpointEnabled: false,
+                                      });
+                                      showToast('已关闭断点');
+                                      return;
+                                    }
+                                    void saveInterceptionConfig({
+                                      ...interceptionConfig,
+                                      breakpointEnabled: true,
+                                    });
+                                    showToast('已启用断点');
+                                  }}
+                                  onContextMenu={(e) => {
+                                    e.stopPropagation();
+                                    e.preventDefault();
+                                    openBreakpointManager();
+                                  }}
+                                  sx={[
+                                    {
+                                      display: 'inline-flex',
+                                      height: '24px',
+                                      width: '24px',
+                                      cursor: 'pointer',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      borderRadius: '50%',
+                                      '&:hover': { backgroundColor: 'var(--bg-hover)' },
+                                    },
+                                    interceptionConfig.breakpointEnabled
+                                      ? { color: 'var(--askable-green)' }
+                                      : {
+                                          color: 'var(--text-secondary)',
+                                          '&:hover': { color: 'var(--text-primary)' },
+                                        },
+                                  ]}
+                                >
+                                  <BreakpointStatusIcon size={15} />
+                                </IconButton>
+                              </TooltipTrigger>
+                              <TooltipContent>
+                                {interceptionConfig.breakpointEnabled ? '断点已启用 (⇧⌘B)' : '断点 (⇧⌘B)'}
+                              </TooltipContent>
+                            </Tooltip>
+                          )}
+
+                          {(quickbarItems.includes('script') || interceptionConfig.scriptEnabled) && (
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <IconButton
+                                  type="button"
+                                  onClick={() => {
+                                    const next = !interceptionConfig.scriptEnabled;
+                                    void useWorkspaceStore.getState().setScriptEnabled(next);
+                                    showToast(next ? '已启用脚本' : '已关闭脚本');
+                                  }}
+                                  onContextMenu={(e) => {
+                                    e.stopPropagation();
+                                    e.preventDefault();
+                                    useWorkspaceStore.getState().setScriptManagerOpen(true);
+                                  }}
+                                  sx={[
+                                    {
+                                      display: 'inline-flex',
+                                      height: '24px',
+                                      width: '24px',
+                                      cursor: 'pointer',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      borderRadius: '50%',
+                                      '&:hover': { backgroundColor: 'var(--bg-hover)' },
+                                    },
+                                    interceptionConfig.scriptEnabled
+                                      ? { color: 'var(--askable-green)' }
+                                      : {
+                                          color: 'var(--text-secondary)',
+                                          '&:hover': { color: 'var(--text-primary)' },
+                                        },
+                                  ]}
+                                >
+                                  <FileCode2 size={15} />
+                                </IconButton>
+                              </TooltipTrigger>
+                              <TooltipContent>
+                                {interceptionConfig.scriptEnabled ? '脚本已启用 (右键管理)' : '脚本 (右键管理)'}
+                              </TooltipContent>
+                            </Tooltip>
+                          )}
+
                           {quickbarItems
-                            .filter((id) => !['mcp', 'rewrite', 'command', 'sysproxy', 'cert'].includes(id))
+                            .filter(
+                              (id) =>
+                                ![
+                                  'mcp',
+                                  'rewrite',
+                                  'breakpoint',
+                                  'gateway',
+                                  'acl',
+                                  'mirror',
+                                  'reverse',
+                                  'script',
+                                  'command',
+                                  'sysproxy',
+                                  'cert',
+                                ].includes(id)
+                            )
                             .map((id) => {
                               const def = QUICKBAR_ITEMS_CATALOG.find((c) => c.id === id);
                               if (!def) return null;
@@ -1018,17 +1630,11 @@ export function App() {
                                     ? interceptionConfig.turboMode
                                     : id === 'incognito'
                                       ? interceptionConfig.incognitoMode
-                                      : id === 'breakpoint'
-                                        ? interceptionConfig.breakpointEnabled
-                                        : id === 'gateway' || id === 'acl'
-                                          ? interceptionConfig.gatewayEnabled
-                                          : id === 'mirror' || id === 'reverse'
-                                            ? interceptionConfig.mirrorEnabled
-                                            : id === 'throttle'
-                                              ? interceptionConfig.throttling.enabled
-                                              : id === 'proxy_chain'
-                                                ? Boolean(prefs.secondaryProxyUrl)
-                                                : Boolean(quickbarToggles[id]);
+                                      : id === 'throttle'
+                                        ? interceptionConfig.throttling.enabled
+                                        : id === 'proxy_chain'
+                                          ? Boolean(prefs.secondaryProxyUrl) || Boolean(prefs.secondaryProxyRules?.some((rule) => rule.enabled))
+                                          : Boolean(quickbarToggles[id]);
                               return (
                                 <Tooltip key={id}>
                                   <TooltipTrigger asChild>
@@ -1054,16 +1660,24 @@ export function App() {
                                           const next = !interceptionConfig.incognitoMode;
                                           void saveInterceptionConfig({ ...interceptionConfig, incognitoMode: next });
                                           showToast(next ? '已开启无痕模式（规则变更不落盘）' : '已关闭无痕模式');
-                                        } else if (id === 'breakpoint') {
-                                          setInterceptionModalTab('breakpoint');
-                                        } else if (id === 'gateway' || id === 'acl') {
-                                          setInterceptionModalTab('gateway');
-                                        } else if (id === 'mirror' || id === 'reverse') {
-                                          setInterceptionModalTab('mirror');
                                         } else if (id === 'throttle') {
                                           setInterceptionModalTab('throttle');
                                         } else if (id === 'proxy_chain') {
                                           setInterceptionModalTab('proxy_chain');
+                                        } else if (id === 'report') {
+                                          void (async () => {
+                                            const ws = useWorkspaceStore.getState();
+                                            if (!ws.reportStatus.running) {
+                                              try {
+                                                const status = await api.startReportServer(9091);
+                                                ws.setReportStatus(status);
+                                              } catch (err) {
+                                                showToast(String((err as Error)?.message || err));
+                                                return;
+                                              }
+                                            }
+                                            useAppStore.getState().setReportInboxOpen(true);
+                                          })();
                                         } else {
                                           toggleQuickbarFeature(id, def.label);
                                         }
@@ -1184,8 +1798,32 @@ export function App() {
                 )}
 
                 {/* Workspace Tab Bar matching real Askable: flush left active tab with top amber bar & open bottom */}
-                <Box sx={{ display: 'flex', height: '36px', flexShrink: 0, alignItems: 'stretch', backgroundColor: 'var(--bg-canvas)' }}>
-                  <Scrollbar scrollY={false} defer={false} sx={{ height: '100%', minWidth: 0, flex: '1 1 0%' }}><Box sx={{ display: 'flex', height: '100%', minWidth: 'max-content', alignItems: 'stretch' }}>
+                <Box
+                  sx={{
+                    display: 'flex',
+                    height: 36,
+                    minHeight: 36,
+                    maxHeight: 36,
+                    flexShrink: 0,
+                    alignItems: 'stretch',
+                    backgroundColor: 'var(--bg-canvas)',
+                  }}
+                >
+                  {/* max-content shrink-wrap so + sits beside the last tab; overflow-x when tabs overflow */}
+                  <Box
+                    sx={{
+                      display: 'flex',
+                      height: '100%',
+                      minWidth: 0,
+                      flex: '0 1 auto',
+                      maxWidth: 'calc(100% - 96px)',
+                      overflowX: 'auto',
+                      overflowY: 'hidden',
+                      scrollbarWidth: 'none',
+                      '&::-webkit-scrollbar': { display: 'none' },
+                    }}
+                  >
+                    <Box sx={{ display: 'flex', height: '100%', width: 'max-content', alignItems: 'stretch' }}>
                     {tabs.map((tab) => {
                       const isActive = tab.id === activeTab.id;
                       const debugCount = Math.min(totalCount, 9999);
@@ -1215,15 +1853,29 @@ export function App() {
                                 borderBottomColor: isActive ? 'transparent' : 'var(--border-subtle)',
                                 backgroundColor: 'var(--bg-canvas)',
                                 color: isActive ? 'var(--text-primary)' : 'var(--text-secondary)',
-                                ...(!isActive && { '&:hover': { backgroundColor: 'var(--bg-hover)' } }),
+                                ...(tab.kind === 'rest' || tab.kind === 'collection' || tab.kind === 'proto' || tab.kind === 'env'
+                                  ? {
+                                      maxWidth: 168,
+                                      minWidth: 0,
+                                      pr: '10px',
+                                      '&:hover': {
+                                        ...(!isActive ? { backgroundColor: 'var(--bg-hover)' } : {}),
+                                        '& .rest-tab-close': { display: 'inline-flex' },
+                                        '& .rest-tab-dirty': { visibility: 'hidden' },
+                                      },
+                                    }
+                                  : !isActive
+                                    ? { '&:hover': { backgroundColor: 'var(--bg-hover)' } }
+                                    : {}),
                                 '&::before': {
                                   content: '""',
                                   position: 'absolute',
                                   top: 0,
                                   left: 0,
                                   right: 0,
-                                  height: '2px',
-                                  backgroundColor: isActive ? 'var(--accent)' : 'transparent',
+                                  // Active: amber 2px bar; inactive: keep the top hairline
+                                  height: isActive ? '2px' : '0.5px',
+                                  backgroundColor: isActive ? 'var(--accent)' : 'var(--border-subtle)',
                                   pointerEvents: 'none',
                                   zIndex: 1,
                                 },
@@ -1263,10 +1915,19 @@ export function App() {
                                     <X size={ICON_SM} />
                                   </ButtonBase>
                                 </>
-                              ) : (
+                              ) : tab.kind === 'session' ? (
                                 <>
-                                  <Box component="span" sx={{ fontFamily: 'var(--font-mono)', fontVariantNumeric: 'tabular-nums', fontSize: 'var(--fs-sm)', fontWeight: 700, color: 'var(--accent)' }}>{tab.method}</Box>
-                                  <Box component="span">{tab.title}</Box>
+                                  <AskableGlyph
+                                    code={GLYPH.HISTORY_CLOCK}
+                                    size={ICON_SM}
+                                    sx={{ color: 'inherit' }}
+                                  />
+                                  <Box component="span">
+                                    {tab.title}
+                                    <Box component="span" sx={{ color: 'var(--text-secondary)' }}>
+                                      ({Math.min(tab.items.length, 9999)})
+                                    </Box>
+                                  </Box>
                                   <ButtonBase
                                     type="button"
                                     onMouseDown={(e) => e.stopPropagation()}
@@ -1279,19 +1940,336 @@ export function App() {
                                     <X size={ICON_SM} />
                                   </ButtonBase>
                                 </>
+                              ) : tab.kind === 'collection' ? (
+                                <>
+                                  {/* Official collection folder tab: cube + truncated name; hover close; dirty yellow dot */}
+                                  <AskableGlyph
+                                    code={GLYPH.COLLECTION_DOC}
+                                    size={ICON_SM}
+                                    sx={{ flexShrink: 0, opacity: 0.95, color: 'inherit' }}
+                                  />
+                                  <Box
+                                    component="span"
+                                    sx={{
+                                      minWidth: 0,
+                                      maxWidth: 112,
+                                      overflow: 'hidden',
+                                      textOverflow: 'ellipsis',
+                                      whiteSpace: 'nowrap',
+                                      fontStyle: tab.dirty ? 'italic' : 'normal',
+                                    }}
+                                    title={tab.title}
+                                  >
+                                    {tab.title}
+                                  </Box>
+                                  <Box
+                                    className="rest-tab-trailing"
+                                    sx={{
+                                      position: 'relative',
+                                      width: 16,
+                                      height: 16,
+                                      flexShrink: 0,
+                                      ml: '2px',
+                                    }}
+                                  >
+                                    {tab.dirty ? (
+                                      <Box
+                                        className="rest-tab-dirty"
+                                        sx={{
+                                          position: 'absolute',
+                                          inset: 0,
+                                          m: 'auto',
+                                          width: 7,
+                                          height: 7,
+                                          borderRadius: '50%',
+                                          backgroundColor: '#e6b422',
+                                        }}
+                                      />
+                                    ) : null}
+                                    <Tooltip>
+                                      <TooltipTrigger asChild>
+                                        <ButtonBase
+                                          type="button"
+                                          className="rest-tab-close"
+                                          onMouseDown={(e) => e.stopPropagation()}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            closeTab(tab.id);
+                                          }}
+                                          sx={{
+                                            position: 'absolute',
+                                            inset: 0,
+                                            display: 'none',
+                                            alignItems: 'center',
+                                            justifyContent: 'center',
+                                            borderRadius: '50%',
+                                            backgroundColor: '#3a3a3c',
+                                            color: 'var(--text-primary)',
+                                            '&:hover': { backgroundColor: '#4a4a4c' },
+                                          }}
+                                        >
+                                          <X size={10} />
+                                        </ButtonBase>
+                                      </TooltipTrigger>
+                                      <TooltipContent>关闭</TooltipContent>
+                                    </Tooltip>
+                                  </Box>
+                                </>
+                              ) : tab.kind === 'env' ? (
+                                <>
+                                  <AskableGlyph
+                                    code={GLYPH.SCRIPT_SQRT}
+                                    size={ICON_SM}
+                                    sx={{ flexShrink: 0, opacity: 0.95, color: 'inherit' }}
+                                  />
+                                  <Box
+                                    component="span"
+                                    sx={{
+                                      minWidth: 0,
+                                      overflow: 'hidden',
+                                      textOverflow: 'ellipsis',
+                                      whiteSpace: 'nowrap',
+                                    }}
+                                  >
+                                    {tab.title}
+                                  </Box>
+                                  <Box
+                                    sx={{
+                                      position: 'relative',
+                                      width: 16,
+                                      height: 16,
+                                      flexShrink: 0,
+                                      ml: '2px',
+                                    }}
+                                  >
+                                    {tab.dirty ? (
+                                      <Box
+                                        className="rest-tab-dirty"
+                                        sx={{
+                                          position: 'absolute',
+                                          inset: 0,
+                                          m: 'auto',
+                                          width: 7,
+                                          height: 7,
+                                          borderRadius: '50%',
+                                          backgroundColor: '#e6b422',
+                                        }}
+                                      />
+                                    ) : null}
+                                    <Tooltip>
+                                      <TooltipTrigger asChild>
+                                        <ButtonBase
+                                          type="button"
+                                          className="rest-tab-close"
+                                          onMouseDown={(e) => e.stopPropagation()}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            closeTab(tab.id);
+                                          }}
+                                          sx={{
+                                            position: 'absolute',
+                                            inset: 0,
+                                            display: 'none',
+                                            alignItems: 'center',
+                                            justifyContent: 'center',
+                                            borderRadius: '50%',
+                                            backgroundColor: '#3a3a3c',
+                                            color: 'var(--text-primary)',
+                                            '&:hover': { backgroundColor: '#4a4a4c' },
+                                          }}
+                                        >
+                                          <X size={10} />
+                                        </ButtonBase>
+                                      </TooltipTrigger>
+                                      <TooltipContent>关闭</TooltipContent>
+                                    </Tooltip>
+                                  </Box>
+                                </>
+                              ) : tab.kind === 'proto' ? (
+                                <>
+                                  <AskableGlyph
+                                    code={GLYPH.SPEC_PROTOBUF}
+                                    size={ICON_SM}
+                                    sx={{ flexShrink: 0, opacity: 0.9 }}
+                                  />
+                                  <Box
+                                    component="span"
+                                    sx={{
+                                      minWidth: 0,
+                                      maxWidth: 112,
+                                      overflow: 'hidden',
+                                      textOverflow: 'ellipsis',
+                                      whiteSpace: 'nowrap',
+                                    }}
+                                    title={tab.title}
+                                  >
+                                    {tab.title}
+                                  </Box>
+                                  <Box
+                                    className="rest-tab-trailing"
+                                    sx={{
+                                      position: 'relative',
+                                      width: 16,
+                                      height: 16,
+                                      flexShrink: 0,
+                                      ml: '2px',
+                                    }}
+                                  >
+                                    {tab.dirty ? (
+                                      <Box
+                                        className="rest-tab-dirty"
+                                        sx={{
+                                          position: 'absolute',
+                                          inset: 0,
+                                          m: 'auto',
+                                          width: 7,
+                                          height: 7,
+                                          borderRadius: '50%',
+                                          backgroundColor: '#e6b422',
+                                        }}
+                                      />
+                                    ) : null}
+                                    <Tooltip>
+                                      <TooltipTrigger asChild>
+                                        <ButtonBase
+                                          type="button"
+                                          className="rest-tab-close"
+                                          onMouseDown={(e) => e.stopPropagation()}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            closeTab(tab.id);
+                                          }}
+                                          sx={{
+                                            position: 'absolute',
+                                            inset: 0,
+                                            display: 'none',
+                                            alignItems: 'center',
+                                            justifyContent: 'center',
+                                            borderRadius: '50%',
+                                            backgroundColor: '#3a3a3c',
+                                            color: 'var(--text-primary)',
+                                            '&:hover': { backgroundColor: '#4a4a4c' },
+                                          }}
+                                        >
+                                          <X size={10} />
+                                        </ButtonBase>
+                                      </TooltipTrigger>
+                                      <TooltipContent>关闭</TooltipContent>
+                                    </Tooltip>
+                                  </Box>
+                                </>
+                              ) : (
+                                <>
+                                  {/* AskableDesign: HTTP / Raw / WebSocket */}
+                                  <AskableGlyph
+                                    code={
+                                      tab.apiKind === 'raw'
+                                        ? GLYPH.API_RAW
+                                        : tab.apiKind === 'websocket'
+                                          ? GLYPH.API_WEBSOCKET
+                                          : tab.apiKind === 'grpc'
+                                            ? GLYPH.API_GRPC
+                                            : GLYPH.API_HTTP
+                                    }
+                                    size={ICON_SM}
+                                    sx={{ flexShrink: 0, opacity: 0.9 }}
+                                  />
+                                  <Box
+                                    component="span"
+                                    sx={{
+                                      minWidth: 0,
+                                      maxWidth: 112,
+                                      overflow: 'hidden',
+                                      textOverflow: 'ellipsis',
+                                      whiteSpace: 'nowrap',
+                                    }}
+                                    title={tab.title}
+                                  >
+                                    {tab.title}
+                                  </Box>
+                                  <Box
+                                    className="rest-tab-trailing"
+                                    sx={{
+                                      position: 'relative',
+                                      width: 16,
+                                      height: 16,
+                                      flexShrink: 0,
+                                      ml: '2px',
+                                    }}
+                                  >
+                                    {tab.dirty ? (
+                                      <Box
+                                        className="rest-tab-dirty"
+                                        sx={{
+                                          position: 'absolute',
+                                          inset: 0,
+                                          m: 'auto',
+                                          width: 7,
+                                          height: 7,
+                                          borderRadius: '50%',
+                                          backgroundColor: '#e6b422',
+                                        }}
+                                      />
+                                    ) : null}
+                                    <Tooltip>
+                                      <TooltipTrigger asChild>
+                                        <ButtonBase
+                                          type="button"
+                                          className="rest-tab-close"
+                                          onMouseDown={(e) => e.stopPropagation()}
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            closeTab(tab.id);
+                                          }}
+                                          sx={{
+                                            position: 'absolute',
+                                            inset: 0,
+                                            display: 'none',
+                                            alignItems: 'center',
+                                            justifyContent: 'center',
+                                            borderRadius: '50%',
+                                            backgroundColor: '#3a3a3c',
+                                            color: 'var(--text-primary)',
+                                            '&:hover': { backgroundColor: '#4a4a4c' },
+                                          }}
+                                        >
+                                          <X size={10} />
+                                        </ButtonBase>
+                                      </TooltipTrigger>
+                                      <TooltipContent>关闭</TooltipContent>
+                                    </Tooltip>
+                                  </Box>
+                                </>
                               )}
                             </ButtonBase>
                           </ContextMenuTrigger>
                           <ContextMenuContent sx={{ width: '168px' }}>
-                            <ContextMenuItem
-                              onSelect={() => void (tab.kind === 'favorites' ? clearFavorites() : clearTraffic())}
-                            >
-                              <Trash2 size={ICON_SM} />
-                              <Box component="span" sx={{ flex: '1 1 0%' }}>清除</Box>
-                              {tab.kind !== 'favorites' && (
-                                <Box component="span" sx={{ fontSize: 'var(--fs-xs)', opacity: 0.6 }}>⇧⌘R</Box>
-                              )}
-                            </ContextMenuItem>
+                            {tab.kind === 'capture' && (
+                              <ContextMenuItem
+                                disabled={totalCount === 0}
+                                onSelect={() => void migrateLiveToNewSession()}
+                              >
+                                <AskableGlyph code={GLYPH.HISTORY_CLOCK} size={ICON_SM} />
+                                <Box component="span">新会话</Box>
+                              </ContextMenuItem>
+                            )}
+                            {tab.kind === 'session' && (
+                              <ContextMenuItem onSelect={() => void activateSession(tab.id)}>
+                                <AskableGlyph code={GLYPH.SIGNAL_LIVE} size={ICON_SM} />
+                                <Box component="span">激活会话</Box>
+                              </ContextMenuItem>
+                            )}
+                            {(tab.kind === 'capture' || tab.kind === 'session' || tab.kind === 'favorites') && (
+                              <ContextMenuItem
+                                onSelect={() => void (tab.kind === 'favorites' ? clearFavorites() : clearTraffic())}
+                              >
+                                <Trash2 size={ICON_SM} />
+                                <Box component="span" sx={{ flex: '1 1 0%' }}>清除</Box>
+                                {tab.kind !== 'favorites' && (
+                                  <Box component="span" sx={{ fontSize: 'var(--fs-xs)', opacity: 0.6 }}>⇧⌘R</Box>
+                                )}
+                              </ContextMenuItem>
+                            )}
                             <ContextMenuItem onSelect={() => openNewRestTab()}>
                               <Plus size={ICON_SM} />
                               <Box component="span">新建 HTTP 请求</Box>
@@ -1313,10 +2291,10 @@ export function App() {
                               关闭其他
                             </ContextMenuItem>
                             <ContextMenuItem
-                              disabled={tabs.length <= 1}
+                              disabled={tabs.filter((t) => t.kind === 'rest').length === 0}
                               onSelect={() => {
                                 for (const t of tabs) {
-                                  if (t.kind !== 'capture') closeTab(t.id);
+                                  if (t.kind === 'rest') closeTab(t.id);
                                 }
                               }}
                             >
@@ -1326,14 +2304,41 @@ export function App() {
                         </ContextMenu>
                       );
                     })}
-                  </Box></Scrollbar>
+                    </Box>
+                  </Box>
 
-                  {/* Remaining right strip carries the 0.5px bottom hairline under + and right cube-slash icon */}
-                  <Box sx={{ position: 'relative', display: 'flex', flex: '1 1 0%', alignItems: 'center', justifyContent: 'space-between', borderBottomWidth: '0.5px', borderBottomStyle: 'solid', borderColor: 'var(--border-subtle)', pl: '0.375rem', pr: '0.875rem' }}>
+                  {/* + sits immediately after the last tab; menu portals above the clamped row */}
+                  <Box
+                    sx={{
+                      position: 'relative',
+                      display: 'flex',
+                      flexShrink: 0,
+                      height: '100%',
+                      alignItems: 'center',
+                      borderBottomWidth: '0.5px',
+                      borderBottomStyle: 'solid',
+                      borderColor: 'var(--border-subtle)',
+                      pl: '0.375rem',
+                      pr: '0.25rem',
+                    }}
+                  >
                     <Button
                       variant="ghost"
                       size="icon-sm"
-                      onClick={() => setPlusMenuOpen((v) => !v)}
+                      onClick={() => {
+                        if (prefs.quickCreateHttp) {
+                          openNewRestTab();
+                          setPlusMenuOpen(false);
+                        } else {
+                          setPlusMenuOpen((v) => !v);
+                        }
+                        setPlusSpecOpen(false);
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setPlusMenuOpen((v) => !v);
+                        setPlusSpecOpen(false);
+                      }}
                       sx={{ height: '1.75rem', width: '1.75rem', color: 'var(--text-secondary)' }}
                     >
                       <Plus size={ICON_MD} />
@@ -1341,106 +2346,301 @@ export function App() {
 
                     {plusMenuOpen && (
                       <Box
-                        onMouseLeave={() => setPlusMenuOpen(false)}
-                        sx={{ position: 'absolute', left: '0.375rem', top: '2rem', zIndex: '1200', width: '184px', borderRadius: '6px', border: '1px solid var(--border-subtle)', borderColor: 'var(--border-strong)', backgroundColor: 'var(--bg-elevated)', p: '0.25rem', boxShadow: 'var(--shadow-popup)' }}
+                        onMouseLeave={() => {
+                          setPlusMenuOpen(false);
+                          setPlusSpecOpen(false);
+                        }}
+                        sx={{
+                          position: 'absolute',
+                          left: '0.375rem',
+                          top: '2rem',
+                          zIndex: 1200,
+                          width: '200px',
+                          borderRadius: '6px',
+                          border: '1px solid var(--border-strong)',
+                          backgroundColor: 'var(--bg-elevated)',
+                          py: '4px',
+                          boxShadow: 'var(--shadow-popup)',
+                        }}
                       >
+                        {(
+                          [
+                            {
+                              key: 'http',
+                              label: '新建HTTP',
+                              icon: <AskableGlyph code={GLYPH.API_HTTP} size={ICON_SM} />,
+                              onClick: () => openNewRestTab(),
+                            },
+                            {
+                              key: 'raw',
+                              label: '新建HTTP报文',
+                              icon: <AskableGlyph code={GLYPH.API_RAW} size={ICON_SM} />,
+                              onClick: () =>
+                                openNewRestTab({
+                                  method: 'GET',
+                                  url: '',
+                                  apiKind: 'raw',
+                                  bodyType: 'raw',
+                                  body: DEFAULT_RAW_HTTP_MESSAGE,
+                                }),
+                            },
+                            {
+                              key: 'ws',
+                              label: '新建WebSocket',
+                              icon: <AskableGlyph code={GLYPH.API_WEBSOCKET} size={ICON_SM} />,
+                              onClick: () =>
+                                openNewRestTab({
+                                  method: 'GET',
+                                  url: '',
+                                  apiKind: 'websocket',
+                                  bodyType: 'text',
+                                  body: '',
+                                  proxyMode: 'none',
+                                  wsPingIntervalSec: 30,
+                                }),
+                            },
+                            {
+                              key: 'grpc',
+                              label: '新建gRPC',
+                              icon: <AskableGlyph code={GLYPH.API_GRPC} size={ICON_SM} />,
+                              onClick: () =>
+                                openNewRestTab({
+                                  method: 'POST',
+                                  url: '',
+                                  apiKind: 'grpc',
+                                  bodyType: 'json',
+                                  body: '{}',
+                                  proxyMode: 'none',
+                                }),
+                            },
+                          ] as const
+                        ).map((item) => (
+                          <ButtonBase
+                            key={item.key}
+                            type="button"
+                            onClick={() => {
+                              setPlusMenuOpen(false);
+                              setPlusSpecOpen(false);
+                              item.onClick();
+                            }}
+                            sx={plusMenuItemSx}
+                          >
+                            <Box sx={plusMenuIconSx}>{item.icon}</Box>
+                            <Box component="span" sx={{ flex: '1 1 auto', minWidth: 0 }}>
+                              {item.label}
+                            </Box>
+                          </ButtonBase>
+                        ))}
+
+                        <Box sx={{ my: '4px', height: '1px', backgroundColor: 'var(--border-subtle)' }} />
+
+                        {/* 新建规范文件 → Protobuf submenu */}
+                        <Box
+                          sx={{ position: 'relative' }}
+                          onMouseEnter={() => setPlusSpecOpen(true)}
+                          onMouseLeave={() => setPlusSpecOpen(false)}
+                        >
+                          <ButtonBase type="button" sx={plusMenuItemSx}>
+                            <Box sx={plusMenuIconSx}>
+                              <AskableGlyph code={GLYPH.SPEC_FILE} size={ICON_SM} />
+                            </Box>
+                            <Box component="span" sx={{ flex: '1 1 auto', minWidth: 0 }}>
+                              新建规范文件
+                            </Box>
+                            <ChevronRight size={14} style={{ flexShrink: 0, opacity: 0.7 }} />
+                          </ButtonBase>
+                          {plusSpecOpen && (
+                            <Box
+                              sx={{
+                                position: 'absolute',
+                                left: '100%',
+                                top: '-4px',
+                                ml: '4px',
+                                zIndex: 1201,
+                                minWidth: '140px',
+                                borderRadius: '6px',
+                                border: '1px solid var(--border-strong)',
+                                backgroundColor: 'var(--bg-elevated)',
+                                py: '4px',
+                                boxShadow: 'var(--shadow-popup)',
+                              }}
+                            >
+                              <ButtonBase
+                                type="button"
+                                onClick={() => {
+                                  setPlusMenuOpen(false);
+                                  setPlusSpecOpen(false);
+                                  openNewProtoTab();
+                                }}
+                                sx={plusMenuItemSx}
+                              >
+                                <Box sx={plusMenuIconSx}>
+                                  <AskableGlyph code={GLYPH.SPEC_PROTOBUF} size={ICON_SM} />
+                                </Box>
+                                <Box component="span">Protobuf</Box>
+                              </ButtonBase>
+                            </Box>
+                          )}
+                        </Box>
+
+                        <Box sx={{ my: '4px', height: '1px', backgroundColor: 'var(--border-subtle)' }} />
+
                         <ButtonBase
                           type="button"
                           onClick={() => {
                             setPlusMenuOpen(false);
-                            openNewRestTab();
+                            setPlusSpecOpen(false);
+                            void handleImportFromClipboard();
                           }}
-                          sx={{ display: 'flex', width: '100%', cursor: 'pointer', alignItems: 'center', gap: '0.5rem', borderRadius: '4px', px: '0.625rem', py: '0.375rem', textAlign: 'left', fontSize: 'var(--fs-base)', color: 'var(--text-primary)', '&:hover': { backgroundColor: 'var(--accent)', color: '#ffffff' } }}
+                          sx={plusMenuItemSx}
                         >
-                          <Send size={ICON_SM} />
-                          <Box component="span">新建HTTP</Box>
-                        </ButtonBase>
-                        <ButtonBase
-                          type="button"
-                          onClick={() => {
-                            setPlusMenuOpen(false);
-                            openNewRestTab({
-                              title: 'HTTP 报文',
-                              method: 'POST',
-                              url: 'https://httpbin.org/post',
-                              body: '{\n  "hello": "world"\n}',
-                            });
-                          }}
-                          sx={{ display: 'flex', width: '100%', cursor: 'pointer', alignItems: 'center', gap: '0.5rem', borderRadius: '4px', px: '0.625rem', py: '0.375rem', textAlign: 'left', fontSize: 'var(--fs-base)', color: 'var(--text-primary)', '&:hover': { backgroundColor: 'var(--accent)', color: '#ffffff' } }}
-                        >
-                          <FileText size={ICON_SM} />
-                          <Box component="span">新建HTTP报文</Box>
-                        </ButtonBase>
-                        <ButtonBase
-                          type="button"
-                          onClick={() => {
-                            setPlusMenuOpen(false);
-                            openNewRestTab({
-                              title: 'WebSocket',
-                              method: 'GET',
-                              url: 'wss://echo.websocket.org',
-                            });
-                          }}
-                          sx={{ display: 'flex', width: '100%', cursor: 'pointer', alignItems: 'center', gap: '0.5rem', borderRadius: '4px', px: '0.625rem', py: '0.375rem', textAlign: 'left', fontSize: 'var(--fs-base)', color: 'var(--text-primary)', '&:hover': { backgroundColor: 'var(--accent)', color: '#ffffff' } }}
-                        >
-                          <Radio size={ICON_SM} />
-                          <Box component="span">新建WebSocket</Box>
-                        </ButtonBase>
-                        <ButtonBase
-                          type="button"
-                          onClick={() => {
-                            setPlusMenuOpen(false);
-                            openNewRestTab({
-                              title: 'gRPC',
-                              method: 'POST',
-                              url: 'https://localhost:50051',
-                            });
-                          }}
-                          sx={{ display: 'flex', width: '100%', cursor: 'pointer', alignItems: 'center', gap: '0.5rem', borderRadius: '4px', px: '0.625rem', py: '0.375rem', textAlign: 'left', fontSize: 'var(--fs-base)', color: 'var(--text-primary)', '&:hover': { backgroundColor: 'var(--accent)', color: '#ffffff' } }}
-                        >
-                          <Globe size={ICON_SM} />
-                          <Box component="span">新建gRPC</Box>
-                        </ButtonBase>
-                        <Box sx={{ my: '0.25rem', borderTop: '1px solid var(--border-subtle)', borderColor: 'var(--border-subtle)' }} />
-                        <ButtonBase
-                          type="button"
-                          onClick={() => void handleImportFromClipboard()}
-                          sx={{ display: 'flex', width: '100%', cursor: 'pointer', alignItems: 'center', gap: '0.5rem', borderRadius: '4px', px: '0.625rem', py: '0.375rem', textAlign: 'left', fontSize: 'var(--fs-base)', color: 'var(--text-primary)', '&:hover': { backgroundColor: 'var(--accent)', color: '#ffffff' } }}
-                        >
-                          <ClipboardPaste size={ICON_SM} />
-                          <Box component="span">从剪贴板导入</Box>
+                          <Box sx={plusMenuIconSx}>
+                            <AskableGlyph code={GLYPH.CLIPBOARD} size={ICON_SM} />
+                          </Box>
+                          <Box component="span" sx={{ flex: '1 1 auto', minWidth: 0 }}>
+                            从剪贴板导入
+                          </Box>
                         </ButtonBase>
                       </Box>
                     )}
+                  </Box>
 
+                  {/* Remaining hairline strip + environment control on the far right */}
+                  <Box
+                    sx={{
+                      flex: '1 1 0%',
+                      minWidth: 0,
+                      height: '100%',
+                      borderBottomWidth: '0.5px',
+                      borderBottomStyle: 'solid',
+                      borderColor: 'var(--border-subtle)',
+                    }}
+                  />
+                  <Box
+                    sx={{
+                      display: 'flex',
+                      flexShrink: 0,
+                      height: '100%',
+                      alignItems: 'center',
+                      borderBottomWidth: '0.5px',
+                      borderBottomStyle: 'solid',
+                      borderColor: 'var(--border-subtle)',
+                      pr: '0.875rem',
+                    }}
+                  >
                     <EnvironmentMenuButton />
                   </Box>
                 </Box>
 
                 {/* Active Workspace Body */}
                 <Box sx={{ display: 'flex', flex: '1 1 0%', minHeight: 0, flexDirection: 'column', overflow: 'hidden' }}>
-                  {activeTab.kind === 'capture' || activeTab.kind === 'favorites' ? (
+                  {activeTab.kind === 'capture' || activeTab.kind === 'favorites' || activeTab.kind === 'session' ? (
                     <>
-                      <FilterBar />
+                      {activeTab.kind !== 'session' && <FilterBar />}
                       <Box sx={{ flex: '1 1 0%', minHeight: 0, borderTopWidth: '0.5px', borderTopStyle: 'solid', borderColor: 'var(--border-subtle)' }}>
-                        <ResizablePanelGroup orientation={prefs.splitDirection}>
-                          <ResizablePanel defaultSize={inspectorOpen ? '50%' : '100%'} minSize={180}>
-                            {previewMode ? <TrafficPreviewGrid /> : <VirtualTrafficTable />}
-                          </ResizablePanel>
-                          {inspectorOpen && (
-                            <>
-                              <ResizableHandle orientation={prefs.splitDirection} />
-                              <ResizablePanel defaultSize="50%" minSize={180}>
-                                <TrafficInspector />
-                              </ResizablePanel>
-                            </>
-                          )}
-                        </ResizablePanelGroup>
+                        {inspectorOpen && inspectorMaximized ? (
+                          <Box
+                            sx={{
+                              display: 'flex',
+                              height: '100%',
+                              flexDirection: prefs.splitDirection === 'vertical' ? 'column' : 'row',
+                            }}
+                          >
+                            <Box
+                              sx={
+                                prefs.splitDirection === 'vertical'
+                                  ? {
+                                      display: 'flex',
+                                      height: '26px',
+                                      flexShrink: 0,
+                                      alignItems: 'center',
+                                      justifyContent: 'flex-end',
+                                      px: '0.5rem',
+                                      borderBottom: '0.5px solid var(--border-subtle)',
+                                      backgroundColor: 'var(--bg-panel)',
+                                    }
+                                  : {
+                                      display: 'flex',
+                                      width: '26px',
+                                      flexShrink: 0,
+                                      flexDirection: 'column',
+                                      alignItems: 'center',
+                                      pt: '0.45rem',
+                                      borderRight: '0.5px solid var(--border-subtle)',
+                                      backgroundColor: 'var(--bg-panel)',
+                                    }
+                              }
+                            >
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <ButtonBase
+                                    type="button"
+                                    aria-label="展开"
+                                    onClick={() => setInspectorMaximized(false)}
+                                    sx={{
+                                      display: 'inline-flex',
+                                      height: '1.25rem',
+                                      width: '1.25rem',
+                                      cursor: 'pointer',
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      borderRadius: '0.25rem',
+                                      color: 'var(--text-secondary)',
+                                      '&:hover': { backgroundColor: 'var(--bg-hover)', color: 'var(--text-primary)' },
+                                    }}
+                                  >
+                                    <svg width="10" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true">
+                                      <path
+                                        d={
+                                          prefs.splitDirection === 'vertical'
+                                            ? 'M1.5 3L5 7.2L8.5 3H1.5Z'
+                                            : 'M3 1.5L7.2 5L3 8.5V1.5Z'
+                                        }
+                                      />
+                                    </svg>
+                                  </ButtonBase>
+                                </TooltipTrigger>
+                                <TooltipContent>展开</TooltipContent>
+                              </Tooltip>
+                            </Box>
+                            <Box sx={{ flex: '1 1 0%', minWidth: 0, minHeight: 0 }}>
+                              <TrafficInspector />
+                            </Box>
+                          </Box>
+                        ) : (
+                          <ResizablePanelGroup orientation={prefs.splitDirection}>
+                            <ResizablePanel defaultSize={inspectorOpen ? '50%' : '100%'} minSize={180}>
+                              {previewMode && activeTab.kind !== 'session' ? <TrafficPreviewGrid /> : <VirtualTrafficTable />}
+                            </ResizablePanel>
+                            {inspectorOpen && (
+                              <>
+                                <ResizableHandle orientation={prefs.splitDirection} />
+                                <ResizablePanel defaultSize="50%" minSize={180}>
+                                  <TrafficInspector />
+                                </ResizablePanel>
+                              </>
+                            )}
+                          </ResizablePanelGroup>
+                        )}
                       </Box>
                     </>
-                  ) : (
-                    <RestView tab={activeTab} />
-                  )}
+                  ) : activeTab.kind === 'rest' ? (
+                    activeTab.apiKind === 'raw' ? (
+                      <RawHttpView tab={activeTab} />
+                    ) : activeTab.apiKind === 'websocket' ? (
+                      <WebSocketView tab={activeTab} />
+                    ) : activeTab.apiKind === 'grpc' ? (
+                      <GrpcView tab={activeTab} />
+                    ) : (
+                      <RestView tab={activeTab} />
+                    )
+                  ) : activeTab.kind === 'collection' ? (
+                    <CollectionView tab={activeTab} />
+                  ) : activeTab.kind === 'env' ? (
+                    <EnvironmentTabView tab={activeTab} />
+                  ) : activeTab.kind === 'proto' ? (
+                    <ProtoEditorView tab={activeTab} />
+                  ) : null}
                 </Box>
               </Box>
             </ResizablePanel>
@@ -1475,46 +2675,36 @@ export function App() {
               <TooltipContent>{zenMode ? '退出禅模式 (⇧⌘\\)' : '进入禅模式 (⇧⌘\\)'}</TooltipContent>
             </Tooltip>
           </Box>
-          <Box sx={{ textAlign: 'center', fontSize: 'var(--fs-base)', color: 'var(--text-secondary)' }}>
-            {filteredCount !== totalCount ? `共 ${filteredCount}/${totalCount} 项` : `共 ${totalCount} 项`}
-            {selectedIds.length > 0 && `（选择 ${selectedIds.length} 项）`}
+          <Box
+            sx={{
+              flex: '1 1 0%',
+              minWidth: 0,
+              px: '0.75rem',
+              textAlign: 'center',
+              fontSize: 'var(--fs-base)',
+              color: 'var(--text-secondary)',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {statusBarCenter}
           </Box>
           <Box sx={{ display: 'flex', width: '210px', alignItems: 'center', justifyContent: 'flex-end', gap: '1rem', pr: '0.25rem' }}>
             {updateAvailable && (
               <ButtonBase
                 type="button"
-                onClick={() => void api.openExternalURL('https://reqable.com/download')}
+                onClick={() => {
+                  if (updateDownload) void api.openExternalURL(updateDownload);
+                  else void api.checkUpdate().then((info) => {
+                    if (info.download) void api.openExternalURL(info.download);
+                  });
+                }}
                 sx={{ cursor: 'pointer', borderRadius: '0.25rem', px: '0.375rem', py: '0.125rem', fontSize: 'var(--fs-sm)', fontWeight: 500, color: 'var(--warn-yellow)', '&:hover': { backgroundColor: 'var(--bg-hover)' } }}
               >
                 新版本
               </ButtonBase>
             )}
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  sx={{ height: '1.5rem', width: '1.5rem', color: 'var(--text-secondary)', '&:hover': { color: 'var(--text-primary)' } }}
-                  onClick={() => setCommunityModalOpen(true)}
-                >
-                  <SparkleAddIcon size={ICON_SM} />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>社区和媒体</TooltipContent>
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  sx={{ height: '1.5rem', width: '1.5rem', color: 'var(--text-secondary)', '&:hover': { color: 'var(--text-primary)' } }}
-                  onClick={() => void api.openExternalURL('https://github.com/reqable/reqable-app/issues')}
-                >
-                  <AskableGlyph code={GLYPH.CHAT_EDIT} size={ICON_SM} />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent>问题反馈</TooltipContent>
-            </Tooltip>
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -1568,10 +2758,26 @@ export function App() {
         <RewriteRuleModal />
         <CertModal />
         <SettingsModal />
+        <AccountModal />
+        <UpgradeModal />
         <CommandPaletteModal />
         <MCPClientsModal />
+        <ReverseProxyModal />
+        <ReportInboxModal />
+        <AccessTokenModal />
         <EditReplayModal />
+        <ReplayOptionsModal />
         <NoteModal />
+        <SaveApiModal />
+        <SaveProtoModal />
+        <CollectionUnsavedCloseModal />
+        <EnvUnsavedCloseModal />
+        <AutoHighlightModal />
+        <ViewUrlModal />
+        <ViewQrModal />
+        <ViewIpLookupModal />
+        <ViewCodegenModal />
+        <CompareModal />
         <BookmarkHostModal />
         <AddBookmarkModal />
         <PortModal />
@@ -1580,8 +2786,13 @@ export function App() {
         <CommunityModal />
         <KeyboardShortcutsModal />
         <NotificationPopover />
+        <BreakpointManagerModal />
+        <GatewayManagerModal />
+        <MirrorManagerModal />
+        <SSLProxyManagerModal />
         <InterceptionModal />
         <ToolboxModal />
+        <ScriptManagerModal />
         <ScriptModal />
         <InfoModal />
 
@@ -1594,7 +2805,7 @@ export function App() {
               useAppStore.setState({ toast: null });
             }
           }}
-          message={toast ?? lastToastRef.current}
+          message={(toast ?? lastToastRef.current).message}
           sx={{
             zIndex: 1300,
             bottom: { xs: '4.5rem', sm: '4.5rem' },
@@ -1605,14 +2816,27 @@ export function App() {
                 minWidth: { xs: 'auto', sm: 'auto' },
                 flexGrow: { xs: 0, sm: 0 },
                 borderRadius: '6px',
-                border: '1px solid var(--border-strong)',
-                backgroundColor: 'var(--bg-elevated)',
+                border:
+                  (toast ?? lastToastRef.current).variant === 'error'
+                    ? '1px solid color-mix(in srgb, var(--status-5xx) 55%, var(--border-strong))'
+                    : '1px solid var(--border-strong)',
+                borderLeft:
+                  (toast ?? lastToastRef.current).variant === 'error'
+                    ? '3px solid var(--status-5xx)'
+                    : '1px solid var(--border-strong)',
+                backgroundColor:
+                  (toast ?? lastToastRef.current).variant === 'error'
+                    ? 'color-mix(in srgb, var(--status-5xx) 12%, var(--bg-elevated))'
+                    : 'var(--bg-elevated)',
                 px: '0.875rem',
                 py: '0.5rem',
                 fontSize: 'var(--fs-base)',
                 fontWeight: 400,
                 lineHeight: 'normal',
-                color: 'var(--text-primary)',
+                color:
+                  (toast ?? lastToastRef.current).variant === 'error'
+                    ? 'var(--status-5xx)'
+                    : 'var(--text-primary)',
                 boxShadow: 'var(--shadow-popup)',
                 '& .MuiSnackbarContent-message': {
                   p: 0,
@@ -1627,6 +2851,32 @@ export function App() {
   );
 }
 
+/** Plus-menu row — match official: fixed icon column, gray hover (not accent fill). */
+const plusMenuItemSx = {
+  display: 'flex',
+  width: '100%',
+  cursor: 'pointer',
+  alignItems: 'center',
+  gap: '10px',
+  borderRadius: 0,
+  px: '12px',
+  py: '7px',
+  textAlign: 'left',
+  fontSize: 'var(--fs-base)',
+  color: 'var(--text-primary)',
+  '&:hover': { backgroundColor: 'var(--bg-hover)' },
+} as const;
+
+const plusMenuIconSx = {
+  width: 16,
+  height: 16,
+  flexShrink: 0,
+  display: 'inline-flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  color: 'var(--text-secondary)',
+} as const;
+
 const RAIL_NAV_ITEMS = [
   { id: 'capture', tooltip: '工作台 (F1)', glyph: GLYPH.CAPTURE_ORBIT },
   { id: 'collections', tooltip: '集合 (F2)', glyph: GLYPH.COLLECTION_DOC },
@@ -1638,6 +2888,19 @@ const RAIL_NAV_ITEMS = [
 
 /** Rail tab row height — MUI indicator uses full row height so the amber bar reads longer. */
 const RAIL_ITEM_H = 48;
+
+const RailNavTab = React.forwardRef<
+  HTMLDivElement,
+  React.ComponentProps<typeof MuiTab> & { tooltip: string }
+>(({ tooltip, ...tabProps }, ref) => (
+  <Tooltip>
+    <TooltipTrigger asChild>
+      <MuiTab ref={ref} {...tabProps} />
+    </TooltipTrigger>
+    <TooltipContent side="right">{tooltip}</TooltipContent>
+  </Tooltip>
+));
+RailNavTab.displayName = 'RailNavTab';
 
 const RailButton: React.FC<{
   active: boolean;

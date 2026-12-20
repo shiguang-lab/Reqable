@@ -17,7 +17,6 @@ type Store struct {
 }
 
 // NewStore creates a Store rooted at dataDir (or ~/.askable if empty).
-// If ~/.askable is missing but legacy ~/.reqable-go exists, the old directory is renamed.
 func NewStore(dataDir string) (*Store, error) {
 	if dataDir == "" {
 		home, err := os.UserHomeDir()
@@ -25,14 +24,6 @@ func NewStore(dataDir string) (*Store, error) {
 			return nil, err
 		}
 		dataDir = filepath.Join(home, ".askable")
-		legacy := filepath.Join(home, ".reqable-go")
-		if _, err := os.Stat(dataDir); errors.Is(err, os.ErrNotExist) {
-			if _, err := os.Stat(legacy); err == nil {
-				if err := os.Rename(legacy, dataDir); err != nil {
-					dataDir = legacy
-				}
-			}
-		}
 	}
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return nil, err
@@ -62,20 +53,21 @@ func (s *Store) LoadPrefs() (model.AppPrefs, error) {
 	if err := json.Unmarshal(data, &prefs); err != nil {
 		return model.DefaultPrefs(), err
 	}
+	def := model.DefaultPrefs()
 	if prefs.ProxyPort <= 0 {
-		prefs.ProxyPort = 9000
+		prefs.ProxyPort = def.ProxyPort
 	}
 	if prefs.ProxyHost == "" {
-		prefs.ProxyHost = "127.0.0.1"
+		prefs.ProxyHost = def.ProxyHost
 	}
 	if prefs.ThemeMode == "" {
-		prefs.ThemeMode = "dark"
+		prefs.ThemeMode = def.ThemeMode
 	}
 	if prefs.AccentColor == "" {
-		prefs.AccentColor = "#F97316"
+		prefs.AccentColor = def.AccentColor
 	}
 	if prefs.SplitDirection == "" {
-		prefs.SplitDirection = "vertical"
+		prefs.SplitDirection = def.SplitDirection
 	}
 	return prefs, nil
 }
@@ -187,6 +179,10 @@ func (s *Store) LoadInterceptionConfig() (model.InterceptionConfig, error) {
 	if cfg.BreakpointRules == nil {
 		cfg.BreakpointRules = []model.BreakpointRule{}
 	}
+	if cfg.ScriptRules == nil {
+		cfg.ScriptRules = []model.ScriptRule{}
+	}
+	model.EnsureSSLProxyProfiles(&cfg)
 	return cfg, nil
 }
 

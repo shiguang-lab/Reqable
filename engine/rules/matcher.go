@@ -3,7 +3,31 @@ package rules
 import (
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
+
+var (
+	regexCache      sync.Map
+	regexCacheCount atomic.Int64
+)
+
+func compileRegexCached(expr string) (*regexp.Regexp, error) {
+	if v, ok := regexCache.Load(expr); ok {
+		return v.(*regexp.Regexp), nil
+	}
+	re, err := regexp.Compile(expr)
+	if err != nil {
+		return nil, err
+	}
+	if regexCacheCount.Load() > 2048 {
+		regexCache = sync.Map{}
+		regexCacheCount.Store(0)
+	}
+	regexCache.Store(expr, re)
+	regexCacheCount.Add(1)
+	return re, nil
+}
 
 // MatchURL checks whether targetURL matches pattern using wildcard (*, ?) or regex mode.
 func MatchURL(pattern, targetURL string, wildcard bool) bool {
@@ -18,7 +42,7 @@ func MatchURL(pattern, targetURL string, wildcard bool) bool {
 		}
 		return re.MatchString(targetURL)
 	}
-	re, err := regexp.Compile(pattern)
+	re, err := compileRegexCached(pattern)
 	if err != nil {
 		return strings.Contains(targetURL, pattern)
 	}
@@ -42,7 +66,7 @@ func MatchURLGroups(pattern, targetURL string, wildcard bool) (bool, []string) {
 		}
 		return true, m[1:]
 	}
-	re, err := regexp.Compile(pattern)
+	re, err := compileRegexCached(pattern)
 	if err != nil {
 		return strings.Contains(targetURL, pattern), nil
 	}
@@ -76,7 +100,7 @@ func compileWildcard(pattern string, capture bool) (*regexp.Regexp, error) {
 		}
 	}
 	b.WriteByte('$')
-	return regexp.Compile(b.String())
+	return compileRegexCached(b.String())
 }
 
 // MatchText tests whether text matches pattern under regex & caseSensitive flags.
@@ -89,7 +113,7 @@ func MatchText(text, pattern string, isRegex, caseSensitive bool) bool {
 		if !caseSensitive {
 			expr = "(?i)" + expr
 		}
-		re, err := regexp.Compile(expr)
+		re, err := compileRegexCached(expr)
 		if err != nil {
 			return false
 		}
@@ -111,7 +135,7 @@ func ReplaceText(text, pattern, replacement string, isRegex, caseSensitive bool)
 		if !caseSensitive {
 			expr = "(?i)" + expr
 		}
-		re, err := regexp.Compile(expr)
+		re, err := compileRegexCached(expr)
 		if err != nil {
 			return text
 		}
@@ -120,6 +144,9 @@ func ReplaceText(text, pattern, replacement string, isRegex, caseSensitive bool)
 	if caseSensitive {
 		return strings.ReplaceAll(text, pattern, replacement)
 	}
-	re := regexp.MustCompile("(?i)" + regexp.QuoteMeta(pattern))
+	re, err := compileRegexCached("(?i)" + regexp.QuoteMeta(pattern))
+	if err != nil {
+		return text
+	}
 	return re.ReplaceAllLiteralString(text, replacement)
 }

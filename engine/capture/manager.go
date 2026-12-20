@@ -12,28 +12,115 @@ import (
 	"github.com/askable/askable/engine/model"
 )
 
-// Manager stores captured traffic records, manages recording state, and computes Workbench aggregations.
-type Manager struct {
-	mu          sync.RWMutex
-	records     []*model.TrafficRecord
-	byID        map[string]*model.TrafficRecord
-	seq         atomic.Int64
-	recording   atomic.Bool
-	maxCapacity int
-	onChange    func()
+const (
+	defaultMaxMemoryBytes int64 = 128 * 1024 * 1024 // 128 MB hot-index cap in RAM
+	coldOffloadThreshold  int   = 4 * 1024          // offload cold payloads > 4 KB to BlobStore
+)
+
+// PayloadStore persists cold TrafficRecord payloads out of Go heap and serves them via LRU + ReadAt.
+type PayloadStore interface {
+	Put(p model.ColdPayload) (offset int64, length int64, err error)
+	Get(offset, length int64) (model.ColdPayload, bool)
+	Reset() error
 }
 
-// NewManager creates a CaptureManager with a bounded ring capacity (default 50,000 records).
+type deleteEvent struct {
+	ver int64
+	id  string
+}
+
+// DirtyExport represents incremental record/delete changes since a prior version.
+type DirtyExport struct {
+	FullReset  bool
+	Upserts    []*model.TrafficRecord
+	DeletedIDs []string
+	AppIcons   map[string]string
+	TotalCount int
+	Version    int64
+}
+
+// Manager stores captured traffic hot metadata, manages recording state, and computes Workbench aggregations.
+type Manager struct {
+	mu              sync.RWMutex
+	records         []*model.TrafficRecord
+	byID            map[string]*model.TrafficRecord
+	idxByID         map[string]int
+	appIcons        map[string]string
+	seq             atomic.Int64
+	clearGen        atomic.Int64
+	recording       atomic.Bool
+	maxCapacity     int
+	maxMemoryBytes  int64
+	totalBytes      int64
+	version         int64
+	structVersion   int64
+	resetVersion    int64
+	clearVersion    int64
+	minDeleteLogVer int64
+	deletedLog      []deleteEvent
+	payloadStore    PayloadStore
+	wb              wbState
+	wbCacheVer      int64
+	wbFlatVer       int64
+	wbCacheSnap     model.WorkbenchSnapshot
+	onChange        func()
+}
+
+// NewManager creates a CaptureManager with a bounded ring capacity (default 50,000 records) and memory budget.
 func NewManager(maxCapacity int) *Manager {
 	if maxCapacity <= 0 {
 		maxCapacity = 50000
 	}
 	m := &Manager{
-		byID:        make(map[string]*model.TrafficRecord),
-		maxCapacity: maxCapacity,
+		byID:           make(map[string]*model.TrafficRecord),
+		idxByID:        make(map[string]int),
+		appIcons:       make(map[string]string),
+		maxCapacity:    maxCapacity,
+		maxMemoryBytes: defaultMaxMemoryBytes,
 	}
 	m.recording.Store(true)
+	m.clearGen.Store(1)
 	return m
+}
+
+func estimateRecordBytes(rec *model.TrafficRecord) int64 {
+	if rec == nil {
+		return 0
+	}
+	n := int64(512 +
+		len(rec.URL) +
+		len(rec.ReqBody) + len(rec.RespBody) +
+		len(rec.ReqBodyText) + len(rec.RespBodyText) +
+		len(rec.ReqBodyHex) + len(rec.RespBodyHex) +
+		len(rec.ReqRaw) + len(rec.RespRaw))
+	for _, h := range rec.ReqHeaders {
+		n += int64(len(h.Key) + len(h.Value) + 16)
+	}
+	for _, h := range rec.RespHeaders {
+		n += int64(len(h.Key) + len(h.Value) + 16)
+	}
+	for _, f := range rec.WSFrames {
+		n += int64(len(f.PayloadText) + len(f.PayloadHex) + 64)
+	}
+	return n
+}
+
+func (m *Manager) internAppIconLocked(rec *model.TrafficRecord) {
+	if rec == nil || rec.AppIcon == "" {
+		return
+	}
+	key := rec.AppID
+	if key == "" {
+		key = rec.AppName
+	}
+	if key == "" {
+		return
+	}
+	if existing, ok := m.appIcons[key]; ok {
+		rec.AppIcon = existing
+		return
+	}
+	m.appIcons[key] = rec.AppIcon
 }
 
 // SetOnChange registers a callback invoked whenever records are added, updated, or cleared.
@@ -41,6 +128,196 @@ func (m *Manager) SetOnChange(fn func()) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.onChange = fn
+}
+
+// SetPayloadStore attaches a disk-backed cold payload store for large request/response bodies.
+func (m *Manager) SetPayloadStore(ps PayloadStore) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.payloadStore = ps
+}
+
+// Version returns the monotonic mutation version of captured records.
+func (m *Manager) Version() int64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.version
+}
+
+// StructVersion returns a monotonic version that bumps only when records are added/removed/cleared
+// or when a record's Host/Path changes (allowing bookmark match caches to skip unchanged metadata updates).
+func (m *Manager) StructVersion() int64 {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.structVersion
+}
+
+func (m *Manager) appendDeleteLogLocked(ver int64, id string) {
+	if id == "" {
+		return
+	}
+	m.deletedLog = append(m.deletedLog, deleteEvent{ver: ver, id: id})
+	limit := m.maxCapacity
+	if limit < 1000 {
+		limit = 1000
+	}
+	if len(m.deletedLog) > limit*2 {
+		drop := len(m.deletedLog) - limit
+		m.minDeleteLogVer = m.deletedLog[drop-1].ver
+		copy(m.deletedLog, m.deletedLog[drop:])
+		m.deletedLog = m.deletedLog[:limit]
+	}
+}
+
+// AckPersistedVersion prunes delete log entries at or below ver once persisted to WAL.
+func (m *Manager) AckPersistedVersion(ver int64) {
+	if ver <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	keep := 0
+	for keep < len(m.deletedLog) && m.deletedLog[keep].ver <= ver {
+		keep++
+	}
+	if keep > 0 {
+		copy(m.deletedLog, m.deletedLog[keep:])
+		m.deletedLog = m.deletedLog[:len(m.deletedLog)-keep]
+		if ver > m.minDeleteLogVer {
+			m.minDeleteLogVer = ver
+		}
+	}
+}
+
+// Count returns the current number of captured records in memory.
+func (m *Manager) Count() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.records)
+}
+
+// BumpVersion advances version and resetVersion (e.g. when external bookmark config changes).
+func (m *Manager) BumpVersion() {
+	m.mu.Lock()
+	m.version++
+	m.resetVersion = m.version
+	m.mu.Unlock()
+}
+
+func (m *Manager) getPayloadStore() PayloadStore {
+	m.mu.RLock()
+	ps := m.payloadStore
+	m.mu.RUnlock()
+	return ps
+}
+
+func coldPayloadSize(rec *model.TrafficRecord) int {
+	if rec == nil {
+		return 0
+	}
+	n := len(rec.ReqBody) + len(rec.ReqBodyText) + len(rec.ReqBodyHex) +
+		len(rec.RespBodyText) + len(rec.RespBodyHex)
+	if rec.TLS != nil && rec.TLS.Certificate != nil {
+		n += len(rec.TLS.Certificate.PEM)
+	}
+	for _, f := range rec.WSFrames {
+		n += len(f.PayloadText) + len(f.PayloadHex) + 32
+	}
+	return n
+}
+
+func offloadColdPayload(ps PayloadStore, rec *model.TrafficRecord) {
+	if ps == nil || rec == nil || rec.BlobLength > 0 || coldPayloadSize(rec) <= coldOffloadThreshold {
+		return
+	}
+	payload := model.ColdPayload{
+		ReqBody:      append([]byte(nil), rec.ReqBody...),
+		ReqBodyText:  rec.ReqBodyText,
+		ReqBodyHex:   rec.ReqBodyHex,
+		RespBodyText: rec.RespBodyText,
+		RespBodyHex:  rec.RespBodyHex,
+		WSFrames:     append([]model.WSFrame(nil), rec.WSFrames...),
+	}
+	if rec.TLS != nil && rec.TLS.Certificate != nil {
+		payload.CertPEM = rec.TLS.Certificate.PEM
+	}
+	off, length, err := ps.Put(payload)
+	if err != nil {
+		return
+	}
+	rec.BlobOffset = off
+	rec.BlobLength = length
+	rec.ReqBody = nil
+	rec.ReqBodyText = ""
+	rec.ReqBodyHex = ""
+	rec.RespBody = nil
+	rec.RespBodyText = ""
+	rec.RespBodyHex = ""
+	rec.ReqRaw = ""
+	rec.RespRaw = ""
+	rec.WSFrames = nil
+	if rec.TLS != nil && rec.TLS.Certificate != nil {
+		rec.TLS.Certificate.PEM = ""
+	}
+}
+
+func hydrateFromStore(ps PayloadStore, rec *model.TrafficRecord) {
+	if ps == nil || rec == nil || rec.BlobLength <= 0 {
+		return
+	}
+	p, ok := ps.Get(rec.BlobOffset, rec.BlobLength)
+	if !ok {
+		return
+	}
+	if len(p.ReqBody) > 0 {
+		rec.ReqBody = p.ReqBody
+	}
+	if p.ReqBodyText != "" {
+		rec.ReqBodyText = p.ReqBodyText
+	}
+	if p.ReqBodyHex != "" {
+		rec.ReqBodyHex = p.ReqBodyHex
+	}
+	if p.RespBodyText != "" {
+		rec.RespBodyText = p.RespBodyText
+	}
+	if p.RespBodyHex != "" {
+		rec.RespBodyHex = p.RespBodyHex
+	}
+	if len(p.WSFrames) > 0 {
+		rec.WSFrames = p.WSFrames
+	}
+	if p.CertPEM != "" && rec.TLS != nil && rec.TLS.Certificate != nil {
+		rec.TLS.Certificate.PEM = p.CertPEM
+	}
+}
+
+func makeBodyLoader(ps PayloadStore) filter.BodyLoader {
+	if ps == nil {
+		return nil
+	}
+	return func(rec *model.TrafficRecord) (string, string) {
+		if rec == nil || rec.BlobLength <= 0 {
+			return rec.ReqBodyText, rec.RespBodyText
+		}
+		p, ok := ps.Get(rec.BlobOffset, rec.BlobLength)
+		if !ok {
+			return rec.ReqBodyText, rec.RespBodyText
+		}
+		return p.ReqBodyText, p.RespBodyText
+	}
+}
+
+// HydrateRecord returns a copy of rec with any offloaded cold payload restored from BlobStore.
+func (m *Manager) HydrateRecord(rec *model.TrafficRecord) *model.TrafficRecord {
+	if rec == nil {
+		return nil
+	}
+	cp := cloneRecord(rec)
+	if cp.BlobLength > 0 {
+		hydrateFromStore(m.getPayloadStore(), cp)
+	}
+	return cp
 }
 
 // IsRecording reports whether traffic capture is currently recording.
@@ -55,30 +332,159 @@ func (m *Manager) SetRecording(enabled bool) {
 
 // NextID allocates a sequential traffic ID and sequence number.
 func (m *Manager) NextID() (string, int64) {
+	id, seq, _ := m.NextIDWithGen()
+	return id, seq
+}
+
+// NextIDWithGen allocates a sequential traffic ID, sequence number, and the active Clear generation.
+// Callers attach ClearGen onto the created TrafficRecord so in-flight requests started before Clear()
+// cannot re-insert stale rows after the capture list is cleared.
+func (m *Manager) NextIDWithGen() (string, int64, int64) {
+	m.mu.RLock()
+	gen := m.clearGen.Load()
 	seq := m.seq.Add(1)
-	return fmt.Sprintf("%d", seq), seq
+	m.mu.RUnlock()
+	return fmt.Sprintf("%d", seq), seq, gen
+}
+
+func cloneRecord(rec *model.TrafficRecord) *model.TrafficRecord {
+	if rec == nil {
+		return nil
+	}
+	cp := *rec
+	cp.ReqHeaders = append([]model.HeaderEntry(nil), rec.ReqHeaders...)
+	cp.RespHeaders = append([]model.HeaderEntry(nil), rec.RespHeaders...)
+	cp.MatchedRules = append([]model.MatchedRuleRef(nil), rec.MatchedRules...)
+	cp.ReqDecoded = cloneDecodedPayload(rec.ReqDecoded)
+	cp.RespDecoded = cloneDecodedPayload(rec.RespDecoded)
+	cp.ScriptLogs = append([]model.ScriptLogEntry(nil), rec.ScriptLogs...)
+	cp.WSFrames = append([]model.WSFrame(nil), rec.WSFrames...)
+	if rec.Connection != nil {
+		connCp := *rec.Connection
+		cp.Connection = &connCp
+	}
+	if rec.TLS != nil {
+		tlsCp := *rec.TLS
+		tlsCp.ClientALPN = append([]string(nil), rec.TLS.ClientALPN...)
+		tlsCp.ClientCipherSuites = append([]string(nil), rec.TLS.ClientCipherSuites...)
+		if rec.TLS.Certificate != nil {
+			certCp := *rec.TLS.Certificate
+			certCp.DNSNames = append([]string(nil), rec.TLS.Certificate.DNSNames...)
+			tlsCp.Certificate = &certCp
+		}
+		cp.TLS = &tlsCp
+	}
+	return &cp
+}
+
+func cloneDecodedPayload(in *model.DecodedPayload) *model.DecodedPayload {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.Queries = append([]model.QueryEntry(nil), in.Queries...)
+	out.Headers = append([]model.HeaderEntry(nil), in.Headers...)
+	if in.Metadata != nil {
+		out.Metadata = make(map[string]string, len(in.Metadata))
+		for k, v := range in.Metadata {
+			out.Metadata[k] = v
+		}
+	}
+	return &out
 }
 
 // Upsert inserts or updates a captured TrafficRecord if recording is active (or already exists).
 func (m *Manager) Upsert(rec *model.TrafficRecord) {
+	m.upsert(rec, false)
+}
+
+// ForceUpsert inserts or updates a record even when recording is paused.
+// Used for synthetic rows such as Askable-originated replays that must always appear.
+func (m *Manager) ForceUpsert(rec *model.TrafficRecord) {
+	m.upsert(rec, true)
+}
+
+func (m *Manager) upsert(rec *model.TrafficRecord, force bool) {
 	if rec == nil {
 		return
 	}
+	if rec.ClearGen > 0 && rec.ClearGen != m.clearGen.Load() {
+		return
+	}
+	if !force && !m.recording.Load() {
+		m.mu.RLock()
+		_, exists := m.idxByID[rec.ID]
+		m.mu.RUnlock()
+		if !exists {
+			return
+		}
+	}
+	snap := cloneRecord(rec)
+	ps := m.getPayloadStore()
+	offloadColdPayload(ps, snap)
+
 	m.mu.Lock()
-	_, exists := m.byID[rec.ID]
-	if !exists && !m.recording.Load() {
+	if snap.ClearGen > 0 && snap.ClearGen != m.clearGen.Load() {
 		m.mu.Unlock()
 		return
 	}
-	if !exists {
-		if len(m.records) >= m.maxCapacity {
-			evicted := m.records[0]
-			m.records = m.records[1:]
-			delete(m.byID, evicted.ID)
-		}
-		m.records = append(m.records, rec)
+	idx, exists := m.idxByID[snap.ID]
+	if !exists && !force && !m.recording.Load() {
+		m.mu.Unlock()
+		return
 	}
-	m.byID[rec.ID] = rec
+	m.version++
+	snap.SyncVersion = m.version
+	m.internAppIconLocked(snap)
+	newBytes := estimateRecordBytes(snap)
+	if !exists {
+		m.structVersion++
+		m.idxByID[snap.ID] = len(m.records)
+		m.records = append(m.records, snap)
+		m.totalBytes += newBytes
+		m.wb.addRecord(snap)
+	} else {
+		oldRec := m.records[idx]
+		oldBytes := estimateRecordBytes(oldRec)
+		if oldRec == nil || oldRec.Host != snap.Host || oldRec.Path != snap.Path {
+			m.structVersion++
+		}
+		if oldRec != nil && !workbenchRelevantEqual(oldRec, snap) {
+			m.wb.removeRecord(oldRec)
+			m.wb.addRecord(snap)
+		}
+		m.records[idx] = snap
+		m.totalBytes += newBytes - oldBytes
+	}
+	m.byID[snap.ID] = snap
+
+	// Evict oldest records when exceeding record capacity or memory budget.
+	evict := 0
+	for len(m.records)-evict > m.maxCapacity || (len(m.records)-evict > 1 && m.totalBytes > m.maxMemoryBytes) {
+		evicted := m.records[evict]
+		delete(m.byID, evicted.ID)
+		delete(m.idxByID, evicted.ID)
+		m.totalBytes -= estimateRecordBytes(evicted)
+		m.structVersion++
+		m.appendDeleteLogLocked(m.version, evicted.ID)
+		m.wb.removeRecord(evicted)
+		evict++
+	}
+	if evict > 0 {
+		m.resetVersion = m.version
+		if m.totalBytes < 0 {
+			m.totalBytes = 0
+		}
+		remain := len(m.records) - evict
+		copy(m.records, m.records[evict:])
+		for i := remain; i < len(m.records); i++ {
+			m.records[i] = nil
+		}
+		m.records = m.records[:remain]
+		for i, r := range m.records {
+			m.idxByID[r.ID] = i
+		}
+	}
 	cb := m.onChange
 	m.mu.Unlock()
 
@@ -90,27 +496,41 @@ func (m *Manager) Upsert(rec *model.TrafficRecord) {
 // LoadRecords restores persisted records into memory without firing onChange notifications,
 // advancing sequence numbers past the highest restored sequence/ID.
 func (m *Manager) LoadRecords(records []*model.TrafficRecord) {
+	m.LoadRecordsWithBlobs(records, false)
+}
+
+// LoadRecordsWithBlobs restores persisted records into memory. When preserveExistingBlobs is true,
+// the attached PayloadStore is kept intact so pre-existing WAL (BlobOffset, BlobLength) pairs stay valid.
+func (m *Manager) LoadRecordsWithBlobs(records []*model.TrafficRecord, preserveExistingBlobs bool) {
 	if len(records) == 0 {
 		return
 	}
 	if len(records) > m.maxCapacity {
 		records = records[len(records)-m.maxCapacity:]
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	ps := m.getPayloadStore()
+	if ps != nil && !preserveExistingBlobs {
+		_ = ps.Reset()
+	}
 
+	prepared := make([]*model.TrafficRecord, 0, len(records))
+	seen := make(map[string]struct{}, len(records))
 	var maxSeq int64
-	m.records = make([]*model.TrafficRecord, 0, len(records))
-	m.byID = make(map[string]*model.TrafficRecord, len(records))
 	for _, rec := range records {
 		if rec == nil || rec.ID == "" {
 			continue
 		}
-		if _, dup := m.byID[rec.ID]; dup {
+		if _, dup := seen[rec.ID]; dup {
 			continue
 		}
-		m.records = append(m.records, rec)
-		m.byID[rec.ID] = rec
+		seen[rec.ID] = struct{}{}
+		snap := cloneRecord(rec)
+		if !preserveExistingBlobs {
+			snap.BlobOffset = 0
+			snap.BlobLength = 0
+		}
+		offloadColdPayload(ps, snap)
+		prepared = append(prepared, snap)
 		if rec.Sequence > maxSeq {
 			maxSeq = rec.Sequence
 		}
@@ -118,6 +538,32 @@ func (m *Manager) LoadRecords(records []*model.TrafficRecord) {
 			maxSeq = n
 		}
 	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.version++
+	m.structVersion++
+	m.resetVersion = m.version
+	m.clearVersion = m.version
+	m.deletedLog = nil
+	m.minDeleteLogVer = 0
+	m.wb.reset()
+	m.wbCacheVer = 0
+	m.wbFlatVer = 0
+	var totalBytes int64
+	m.records = make([]*model.TrafficRecord, 0, len(prepared))
+	m.byID = make(map[string]*model.TrafficRecord, len(prepared))
+	m.idxByID = make(map[string]int, len(prepared))
+	for _, snap := range prepared {
+		m.internAppIconLocked(snap)
+		snap.SyncVersion = m.version
+		totalBytes += estimateRecordBytes(snap)
+		m.idxByID[snap.ID] = len(m.records)
+		m.records = append(m.records, snap)
+		m.byID[snap.ID] = snap
+	}
+	m.totalBytes = totalBytes
 	if cur := m.seq.Load(); maxSeq > cur {
 		m.seq.Store(maxSeq)
 	}
@@ -143,12 +589,98 @@ func (m *Manager) ExportSnapshot() []*model.TrafficRecord {
 	return out
 }
 
-// GetByID returns a copy-safe pointer to a full TrafficRecord by ID.
+// GetByID returns a copy-safe pointer to a full TrafficRecord by ID, hydrating offloaded cold fields.
 func (m *Manager) GetByID(id string) (*model.TrafficRecord, bool) {
 	m.mu.RLock()
-	defer m.mu.RUnlock()
 	rec, ok := m.byID[id]
-	return rec, ok
+	var cp *model.TrafficRecord
+	if ok {
+		cp = cloneRecord(rec)
+	}
+	ps := m.payloadStore
+	m.mu.RUnlock()
+	if !ok {
+		return nil, false
+	}
+	hydrateFromStore(ps, cp)
+	return cp, true
+}
+
+// ExportDirtySince returns records updated or deleted since sinceVer for incremental WAL persistence.
+func (m *Manager) ExportDirtySince(sinceVer int64) DirtyExport {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	if m.version == sinceVer && sinceVer > 0 {
+		return DirtyExport{TotalCount: len(m.records), Version: m.version}
+	}
+
+	copyIcons := func(recs []*model.TrafficRecord) map[string]string {
+		icons := make(map[string]string)
+		for _, rec := range recs {
+			if rec == nil {
+				continue
+			}
+			key := rec.AppID
+			if key == "" {
+				key = rec.AppName
+			}
+			if key == "" {
+				continue
+			}
+			if rec.AppIcon != "" {
+				icons[key] = rec.AppIcon
+			} else if icon, ok := m.appIcons[key]; ok {
+				icons[key] = icon
+			}
+		}
+		return icons
+	}
+
+	fullSnapshot := func() DirtyExport {
+		out := make([]*model.TrafficRecord, 0, len(m.records))
+		for _, rec := range m.records {
+			if rec != nil {
+				out = append(out, cloneRecord(rec))
+			}
+		}
+		return DirtyExport{
+			FullReset:  true,
+			Upserts:    out,
+			AppIcons:   copyIcons(out),
+			TotalCount: len(m.records),
+			Version:    m.version,
+		}
+	}
+
+	if sinceVer <= 0 || sinceVer < m.clearVersion || sinceVer < m.minDeleteLogVer {
+		return fullSnapshot()
+	}
+
+	upserts := make([]*model.TrafficRecord, 0)
+	upsertedSet := make(map[string]struct{})
+	for _, rec := range m.records {
+		if rec != nil && rec.SyncVersion > sinceVer {
+			upserts = append(upserts, cloneRecord(rec))
+			upsertedSet[rec.ID] = struct{}{}
+		}
+	}
+	var deletedIDs []string
+	for _, ev := range m.deletedLog {
+		if ev.ver > sinceVer {
+			if _, ok := upsertedSet[ev.id]; !ok {
+				deletedIDs = append(deletedIDs, ev.id)
+			}
+		}
+	}
+	return DirtyExport{
+		FullReset:  false,
+		Upserts:    upserts,
+		DeletedIDs: deletedIDs,
+		AppIcons:   copyIcons(upserts),
+		TotalCount: len(m.records),
+		Version:    m.version,
+	}
 }
 
 // Clear removes all captured traffic records.
@@ -156,7 +688,22 @@ func (m *Manager) Clear() {
 	m.mu.Lock()
 	m.records = nil
 	m.byID = make(map[string]*model.TrafficRecord)
+	m.idxByID = make(map[string]int)
+	m.totalBytes = 0
+	m.version++
+	m.structVersion++
+	m.resetVersion = m.version
+	m.clearVersion = m.version
+	m.deletedLog = nil
+	m.minDeleteLogVer = 0
+	m.wb.reset()
+	m.wbCacheVer = 0
+	m.wbFlatVer = 0
+	m.clearGen.Add(1)
 	m.seq.Store(0)
+	if m.payloadStore != nil {
+		_ = m.payloadStore.Reset()
+	}
 	cb := m.onChange
 	m.mu.Unlock()
 
@@ -170,15 +717,38 @@ func (m *Manager) removeMatching(shouldRemove func(*model.TrafficRecord) bool) {
 	m.mu.Lock()
 	kept := make([]*model.TrafficRecord, 0, len(m.records))
 	newMap := make(map[string]*model.TrafficRecord, len(m.records))
+	newIdx := make(map[string]int, len(m.records))
+	var removedIDs []string
+	var totalBytes int64
+	removed := false
 	for _, rec := range m.records {
 		if shouldRemove(rec) {
+			removed = true
+			if rec != nil {
+				removedIDs = append(removedIDs, rec.ID)
+			}
 			continue
 		}
+		newIdx[rec.ID] = len(kept)
 		kept = append(kept, rec)
 		newMap[rec.ID] = rec
+		totalBytes += estimateRecordBytes(rec)
 	}
 	m.records = kept
 	m.byID = newMap
+	m.idxByID = newIdx
+	m.totalBytes = totalBytes
+	if removed {
+		m.version++
+		m.structVersion++
+		m.resetVersion = m.version
+		for _, id := range removedIDs {
+			m.appendDeleteLogLocked(m.version, id)
+		}
+		m.wb.reset()
+		m.wbCacheVer = 0
+		m.wbFlatVer = 0
+	}
 	cb := m.onChange
 	m.mu.Unlock()
 
@@ -235,6 +805,8 @@ func (m *Manager) mutateRecord(id string, fn func(*model.TrafficRecord)) (*model
 	rec, ok := m.byID[id]
 	if ok {
 		fn(rec)
+		m.version++
+		rec.SyncVersion = m.version
 	}
 	cb := m.onChange
 	m.mu.Unlock()
@@ -255,7 +827,17 @@ func (m *Manager) SetBookmark(id string, bookmarked bool, color string) (*model.
 // SetFavorite toggles whether a record is starred under 收藏 -> 我的收藏.
 func (m *Manager) SetFavorite(id string, favorited bool) (*model.TrafficRecord, bool) {
 	return m.mutateRecord(id, func(rec *model.TrafficRecord) {
-		rec.Favorited = favorited
+		if rec.Favorited != favorited {
+			rec.Favorited = favorited
+			if m.wb.inited {
+				if favorited {
+					m.wb.favoriteCount++
+				} else if m.wb.favoriteCount > 0 {
+					m.wb.favoriteCount--
+				}
+				m.wb.contentVer++
+			}
+		}
 	})
 }
 
@@ -273,11 +855,17 @@ func (m *Manager) SetHighlights(ids []string, color string) int {
 	}
 	m.mu.Lock()
 	updated := 0
+	m.version++
+	ver := m.version
 	for _, id := range ids {
 		if rec, ok := m.byID[id]; ok {
 			rec.Highlight = color
+			rec.SyncVersion = ver
 			updated++
 		}
+	}
+	if updated == 0 {
+		m.version--
 	}
 	cb := m.onChange
 	m.mu.Unlock()
@@ -291,11 +879,20 @@ func (m *Manager) SetHighlights(ids []string, color string) int {
 func (m *Manager) ClearBookmarks() {
 	m.mu.Lock()
 	changed := false
+	nextVer := m.version + 1
 	for _, rec := range m.records {
 		if rec.Bookmarked {
 			rec.Bookmarked = false
 			rec.BookmarkColor = ""
+			rec.SyncVersion = nextVer
 			changed = true
+		}
+	}
+	if changed {
+		m.version = nextVer
+		if m.wb.inited {
+			m.wb.favoriteCount = 0
+			m.wb.contentVer++
 		}
 	}
 	cb := m.onChange
@@ -309,10 +906,19 @@ func (m *Manager) ClearBookmarks() {
 func (m *Manager) ClearFavorites() {
 	m.mu.Lock()
 	changed := false
+	nextVer := m.version + 1
 	for _, rec := range m.records {
 		if rec.Favorited {
 			rec.Favorited = false
+			rec.SyncVersion = nextVer
 			changed = true
+		}
+	}
+	if changed {
+		m.version = nextVer
+		if m.wb.inited {
+			m.wb.favoriteCount = 0
+			m.wb.contentVer++
 		}
 	}
 	cb := m.onChange
@@ -324,187 +930,103 @@ func (m *Manager) ClearFavorites() {
 
 // FilterSummaries returns lightweight TrafficSummary items matching query, plus total count.
 func (m *Manager) FilterSummaries(query model.FilterQuery) ([]model.TrafficSummary, int) {
+	items, _, _, total, _ := m.FilterSummariesDelta(model.FilterQuery{
+		SchemeFilter:      query.SchemeFilter,
+		ProtocolFilter:    query.ProtocolFilter,
+		MediaFilters:      query.MediaFilters,
+		StatusGroups:      query.StatusGroups,
+		OnlyBookmarked:    query.OnlyBookmarked,
+		OnlyFavorited:     query.OnlyFavorited,
+		OnlyRewritten:     query.OnlyRewritten,
+		SelectedBookmarks: query.SelectedBookmarks,
+		SelectedDevices:   query.SelectedDevices,
+		SelectedApps:      query.SelectedApps,
+		SelectedDomains:   query.SelectedDomains,
+		Conditions:        query.Conditions,
+		QuickKeyword:      query.QuickKeyword,
+		HeaderKeys:        query.HeaderKeys,
+	})
+	return items, total
+}
+
+// FilterSummariesDelta returns either full matching summaries or only records updated after SinceVersion.
+func (m *Manager) FilterSummariesDelta(query model.FilterQuery) (items []model.TrafficSummary, removedIDs []string, incremental bool, total int, version int64) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	out := make([]model.TrafficSummary, 0, len(m.records))
+	version = m.version
+	total = len(m.records)
+	if query.SinceVersion > 0 && query.SinceVersion == version {
+		return []model.TrafficSummary{}, nil, true, total, version
+	}
+
+	loader := makeBodyLoader(m.payloadStore)
+	if query.SinceVersion > 0 && query.SinceVersion >= m.resetVersion {
+		items = make([]model.TrafficSummary, 0)
+		for _, rec := range m.records {
+			if rec.SyncVersion <= query.SinceVersion {
+				continue
+			}
+			if filter.MatchRecordWithBody(rec, query, loader) {
+				items = append(items, rec.ToSummaryWithHeaderKeys(query.HeaderKeys))
+			} else {
+				removedIDs = append(removedIDs, rec.ID)
+			}
+		}
+		return items, removedIDs, true, total, version
+	}
+
+	items = make([]model.TrafficSummary, 0, len(m.records))
 	for _, rec := range m.records {
-		if filter.MatchRecord(rec, query) {
-			out = append(out, rec.ToSummary())
+		if filter.MatchRecordWithBody(rec, query, loader) {
+			items = append(items, rec.ToSummaryWithHeaderKeys(query.HeaderKeys))
 		}
 	}
-	return out, len(m.records)
+	return items, nil, false, total, version
+}
+
+// BuildWorkbenchCached returns an incrementally maintained WorkbenchSnapshot,
+// avoiding full scans or Trie rebuilds when structural/workbench metadata has not changed.
+func (m *Manager) BuildWorkbenchCached(filteredCount int) (model.WorkbenchSnapshot, int64) {
+	m.mu.RLock()
+	if m.wb.inited && m.wbFlatVer == m.wb.contentVer && m.wbCacheVer > 0 {
+		snap := m.wbCacheSnap
+		snap.FilteredCount = filteredCount
+		ver := m.version
+		m.mu.RUnlock()
+		return snap, ver
+	}
+	m.mu.RUnlock()
+
+	m.mu.Lock()
+	if !m.wb.inited {
+		m.wb.buildFrom(m.records)
+	}
+	snap := m.wb.snapshot(len(m.records))
+	m.wbCacheSnap = snap
+	m.wbFlatVer = m.wb.contentVer
+	m.wbCacheVer = m.version
+	ver := m.version
+	m.mu.Unlock()
+
+	snap.FilteredCount = filteredCount
+	return snap, ver
 }
 
 // BuildWorkbench aggregates Bookmarks, Applications, and Domain path trees across all captured records.
 func (m *Manager) BuildWorkbench(query model.FilterQuery) model.WorkbenchSnapshot {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	deviceCounts := make(map[string]*model.DeviceNode)
-	appCounts := make(map[string]*model.AppNode)
-	domainCounts := make(map[string]*model.DomainNode)
-	domainTries := make(map[string]*pathTrieNode)
-	deviceAppSet := make(map[string]map[string]struct{})
-	appHostSet := make(map[string]map[string]struct{})
-
-	bookmarkedCount := 0
-	favoriteCount := 0
 	filteredCount := 0
-
+	m.mu.RLock()
+	loader := makeBodyLoader(m.payloadStore)
 	for _, rec := range m.records {
-		if filter.MatchRecord(rec, query) {
+		if filter.MatchRecordWithBody(rec, query, loader) {
 			filteredCount++
 		}
-		if rec.Bookmarked {
-			bookmarkedCount++
-		}
-		if rec.Favorited {
-			favoriteCount++
-		}
-
-		deviceKey := rec.DeviceLabel()
-		if node, ok := deviceCounts[deviceKey]; ok {
-			node.Count++
-		} else {
-			deviceCounts[deviceKey] = &model.DeviceNode{
-				ID:    deviceKey,
-				Name:  deviceKey,
-				Count: 1,
-			}
-		}
-
-		appKey := rec.AppID
-		if appKey == "" {
-			appKey = rec.AppName
-		}
-		if appKey == "" {
-			appKey = "unknown"
-		}
-		appName := rec.AppName
-		if appName == "" {
-			appName = "Unknown"
-		}
-		if node, ok := appCounts[appKey]; ok {
-			node.Count++
-			if node.AppIcon == "" && rec.AppIcon != "" {
-				node.AppIcon = rec.AppIcon
-			}
-		} else {
-			appCounts[appKey] = &model.AppNode{
-				AppID:   appKey,
-				AppName: appName,
-				AppIcon: rec.AppIcon,
-				Count:   1,
-			}
-		}
-
-		if _, ok := deviceAppSet[deviceKey]; !ok {
-			deviceAppSet[deviceKey] = make(map[string]struct{})
-		}
-		deviceAppSet[deviceKey][appKey] = struct{}{}
-		if appName != "" && appName != appKey {
-			deviceAppSet[deviceKey][appName] = struct{}{}
-		}
-
-		host := rec.Host
-		if host != "" {
-			if dn, ok := domainCounts[host]; ok {
-				dn.Count++
-			} else {
-				domainCounts[host] = &model.DomainNode{
-					Host:   host,
-					Scheme: rec.Scheme,
-					Count:  1,
-				}
-				domainTries[host] = &pathTrieNode{
-					children: make(map[string]*pathTrieNode),
-				}
-			}
-			insertPathIntoTrie(domainTries[host], rec.Path, rec.MediaCategory)
-
-			if _, ok := appHostSet[appKey]; !ok {
-				appHostSet[appKey] = make(map[string]struct{})
-			}
-			appHostSet[appKey][host] = struct{}{}
-			if appName != "" && appName != appKey {
-				if _, ok := appHostSet[appName]; !ok {
-					appHostSet[appName] = make(map[string]struct{})
-				}
-				appHostSet[appName][host] = struct{}{}
-			}
-		}
 	}
+	m.mu.RUnlock()
 
-	devices := make([]model.DeviceNode, 0, len(deviceCounts))
-	for _, d := range deviceCounts {
-		devices = append(devices, *d)
-	}
-	sort.Slice(devices, func(i, j int) bool {
-		// 本机固定靠前，其余按名称
-		if devices[i].ID == "本机" {
-			return true
-		}
-		if devices[j].ID == "本机" {
-			return false
-		}
-		return strings.ToLower(devices[i].Name) < strings.ToLower(devices[j].Name)
-	})
-
-	apps := make([]model.AppNode, 0, len(appCounts))
-	for _, a := range appCounts {
-		apps = append(apps, *a)
-	}
-	sort.Slice(apps, func(i, j int) bool {
-		if apps[i].Count != apps[j].Count {
-			return apps[i].Count > apps[j].Count
-		}
-		return strings.ToLower(apps[i].AppName) < strings.ToLower(apps[j].AppName)
-	})
-
-	domains := make([]model.DomainNode, 0, len(domainCounts))
-	for host, dn := range domainCounts {
-		if root := domainTries[host]; root != nil && len(root.children) > 0 {
-			dn.Children = flattenPathTrie(host, root)
-		}
-		domains = append(domains, *dn)
-	}
-	sort.Slice(domains, func(i, j int) bool {
-		return strings.ToLower(domains[i].Host) < strings.ToLower(domains[j].Host)
-	})
-
-	_ = bookmarkedCount // legacy record flag; workbench bookmarks come from BookmarkConfig
-
-	deviceApps := make(map[string][]string, len(deviceAppSet))
-	for device, set := range deviceAppSet {
-		list := make([]string, 0, len(set))
-		for app := range set {
-			list = append(list, app)
-		}
-		sort.Strings(list)
-		deviceApps[device] = list
-	}
-	appHosts := make(map[string][]string, len(appHostSet))
-	for app, set := range appHostSet {
-		list := make([]string, 0, len(set))
-		for host := range set {
-			list = append(list, host)
-		}
-		sort.Strings(list)
-		appHosts[app] = list
-	}
-
-	return model.WorkbenchSnapshot{
-		Bookmarks:     nil, // filled by CaptureService from persisted BookmarkConfig
-		Devices:       devices,
-		Applications:  apps,
-		Domains:       domains,
-		DeviceApps:    deviceApps,
-		AppHosts:      appHosts,
-		TotalCount:    len(m.records),
-		FilteredCount: filteredCount,
-		FavoriteCount: favoriteCount,
-	}
+	snap, _ := m.BuildWorkbenchCached(filteredCount)
+	return snap
 }
 
 // HostTrafficCounts returns how many captured records belong to each host.
@@ -523,22 +1045,39 @@ func (m *Manager) HostTrafficCounts() map[string]int {
 
 // CountBookmarkMatches returns how many records match a bookmark host/path pattern.
 func (m *Manager) CountBookmarkMatches(host, path string) int {
+	counts := m.CountBookmarksBatch([]model.BookmarkItem{{Host: host, Path: path}})
+	if len(counts) == 0 {
+		return 0
+	}
+	return counts[0]
+}
+
+// CountBookmarksBatch counts matches for all provided bookmark items in a single pass.
+func (m *Manager) CountBookmarksBatch(items []model.BookmarkItem) []int {
+	counts := make([]int, len(items))
+	if len(items) == 0 {
+		return counts
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	item := model.BookmarkItem{Host: host, Path: path}
-	n := 0
 	for _, rec := range m.records {
-		if item.Matches(rec.Host, rec.Path) {
-			n++
+		if rec == nil {
+			continue
+		}
+		for i := range items {
+			if items[i].Matches(rec.Host, rec.Path) {
+				counts[i]++
+			}
 		}
 	}
-	return n
+	return counts
 }
 
 type pathTrieNode struct {
 	segment       string
 	pathPrefix    string
 	count         int
+	leafCount     int
 	isLeaf        bool
 	mediaCategory model.MediaCategory
 	children      map[string]*pathTrieNode
@@ -577,6 +1116,7 @@ func insertPathIntoTrie(root *pathTrieNode, rawPath string, media model.MediaCat
 		}
 	}
 	if cur != root {
+		cur.leafCount++
 		cur.isLeaf = true
 		if media != "" {
 			cur.mediaCategory = media

@@ -11,10 +11,25 @@ import (
 	"unicode/utf8"
 
 	"github.com/andybalholm/brotli"
+	"github.com/askable/askable/engine/model"
 	"github.com/klauspost/compress/zstd"
 )
 
-const maxInspectTextBytes = 2 * 1024 * 1024 // 2 MB cap for UI text/hex preview
+const (
+	maxInspectTextBytes = 512 * 1024      // 512 KB cap for UI text preview
+	maxStoredReqBody    = 2 * 1024 * 1024 // 2 MB cap for retained replay request body
+)
+
+// BoundedReqBody returns a bounded copy/slice of raw request bytes for replay retention.
+func BoundedReqBody(raw []byte) []byte {
+	if len(raw) == 0 {
+		return nil
+	}
+	if len(raw) > maxStoredReqBody {
+		return raw[:maxStoredReqBody]
+	}
+	return raw
+}
 
 // DecodeBodyForInspect decompresses Content-Encoding (gzip/deflate/br/zstd) and returns
 // a human-readable string (if textual) or hex dump, plus an isBinary flag.
@@ -30,8 +45,8 @@ func DecodeBodyForInspect(raw []byte, contentEncoding, contentType string) (text
 	}
 
 	hexSample := sample
-	if len(hexSample) > 64*1024 {
-		hexSample = hexSample[:64*1024]
+	if len(hexSample) > 32*1024 {
+		hexSample = hexSample[:32*1024]
 	}
 	hexDump = hex.Dump(hexSample)
 
@@ -43,9 +58,24 @@ func DecodeBodyForInspect(raw []byte, contentEncoding, contentType string) (text
 
 func decompressBody(raw []byte, encoding string) []byte {
 	enc := strings.ToLower(strings.TrimSpace(encoding))
-	switch enc {
-	case "", "identity":
+	if enc == "" || enc == "identity" {
 		return raw
+	}
+	parts := strings.Split(enc, ",")
+	cur := raw
+	// Apply encodings in reverse order (last applied encoding is decoded first).
+	for i := len(parts) - 1; i >= 0; i-- {
+		single := strings.TrimSpace(parts[i])
+		if single == "" || single == "identity" {
+			continue
+		}
+		cur = decompressSingle(cur, single)
+	}
+	return cur
+}
+
+func decompressSingle(raw []byte, enc string) []byte {
+	switch enc {
 	case "gzip":
 		r, err := gzip.NewReader(bytes.NewReader(raw))
 		if err != nil {
@@ -135,4 +165,62 @@ func FormatRawHTTP(startLine string, headers [][2]string, bodyText string, isBin
 		b.WriteString(bodyText)
 	}
 	return b.String()
+}
+
+// BuildRecordRawReq formats the raw HTTP request on demand from a stored TrafficRecord.
+func BuildRecordRawReq(rec *model.TrafficRecord) string {
+	if rec == nil {
+		return ""
+	}
+	target := rec.Path
+	if target == "" {
+		target = "/"
+	}
+	if rec.RawQuery != "" {
+		target += "?" + rec.RawQuery
+	}
+	proto := rec.Protocol
+	if proto == "" {
+		proto = "HTTP/1.1"
+	}
+	pairs := make([][2]string, 0, len(rec.ReqHeaders)+1)
+	hasHost := false
+	for _, h := range rec.ReqHeaders {
+		if h.Disabled {
+			continue
+		}
+		if strings.EqualFold(h.Key, "Host") {
+			hasHost = true
+		}
+		pairs = append(pairs, [2]string{h.Key, h.Value})
+	}
+	if !hasHost && rec.Host != "" {
+		pairs = append([][2]string{{"Host", rec.Host}}, pairs...)
+	}
+	return FormatRawHTTP(fmt.Sprintf("%s %s %s", rec.Method, target, proto), pairs, rec.ReqBodyText, rec.ReqIsBinary, rec.ReqBodySize)
+}
+
+// BuildRecordRawResp formats the raw HTTP response on demand from a stored TrafficRecord.
+func BuildRecordRawResp(rec *model.TrafficRecord) string {
+	if rec == nil || (rec.StatusCode == 0 && len(rec.RespHeaders) == 0 && rec.RespBodySize == 0 && rec.RespBodyText == "") {
+		return ""
+	}
+	proto := rec.Protocol
+	if proto == "" {
+		proto = "HTTP/1.1"
+	}
+	status := strings.TrimSpace(rec.StatusText)
+	if status == "" && rec.StatusCode > 0 {
+		status = fmt.Sprintf("%d", rec.StatusCode)
+	} else if rec.StatusCode > 0 && !strings.HasPrefix(status, fmt.Sprintf("%d", rec.StatusCode)) {
+		status = fmt.Sprintf("%d %s", rec.StatusCode, status)
+	}
+	pairs := make([][2]string, 0, len(rec.RespHeaders))
+	for _, h := range rec.RespHeaders {
+		if h.Disabled {
+			continue
+		}
+		pairs = append(pairs, [2]string{h.Key, h.Value})
+	}
+	return FormatRawHTTP(fmt.Sprintf("%s %s", proto, status), pairs, rec.RespBodyText, rec.RespIsBinary, rec.RespBodySize)
 }

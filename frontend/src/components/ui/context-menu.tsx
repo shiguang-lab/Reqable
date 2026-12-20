@@ -50,7 +50,7 @@ const itemCss = `
   gap: 8px;
   border-radius: 4px;
   padding: 4px 10px;
-  font-size: 12px;
+  font-size: 14px;
   line-height: 1.4;
   outline: none;
   color: var(--text-primary);
@@ -72,8 +72,11 @@ const SeparatorRoot = styled(RadixMenu.Separator)`
   background-color: var(--border-subtle);
 `;
 
-export const ContextMenu: React.FC<{ children?: React.ReactNode }> = ({ children }) => (
-  <RadixMenu.Root>{children}</RadixMenu.Root>
+export const ContextMenu: React.FC<{
+  children?: React.ReactNode;
+  onOpenChange?: (open: boolean) => void;
+}> = ({ children, onOpenChange }) => (
+  <RadixMenu.Root onOpenChange={onOpenChange}>{children}</RadixMenu.Root>
 );
 
 export const ContextMenuGroup: React.FC<{ children?: React.ReactNode }> = ({ children }) => (
@@ -111,7 +114,7 @@ export interface ContextMenuItemProps {
   className?: string;
   sx?: SxProps<Theme>;
   disabled?: boolean;
-  onSelect?: () => void;
+  onSelect?: (event: Event) => void;
   onClick?: React.MouseEventHandler<HTMLElement>;
   children?: React.ReactNode;
 }

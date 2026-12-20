@@ -1,11 +1,15 @@
 package service
 
 import (
+	"encoding/base64"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/askable/askable/app/entitlement"
 	"github.com/askable/askable/app/eventbus"
 	"github.com/askable/askable/engine/model"
 	"github.com/askable/askable/engine/rules"
@@ -14,11 +18,12 @@ import (
 
 // RewriteService manages CRUD, ordering, folder grouping, and toggle state for Rewrite rules.
 type RewriteService struct {
-	mu     sync.Mutex
-	engine *rules.RewriteEngine
-	store  *storage.Store
-	bus    *eventbus.Bus
-	prefs  *model.AppPrefs
+	mu          sync.Mutex
+	engine      *rules.RewriteEngine
+	store       *storage.Store
+	bus         *eventbus.Bus
+	prefs       *model.AppPrefs
+	entitlement *entitlement.Manager
 }
 
 // NewRewriteService constructs a RewriteService.
@@ -36,9 +41,31 @@ func NewRewriteService(
 	}
 }
 
+// SetEntitlement attaches the entitlement manager for rule quota checks.
+func (s *RewriteService) SetEntitlement(mgr *entitlement.Manager) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entitlement = mgr
+}
+
 // GetConfig returns the current rewrite folders, rules, and global enabled flag.
 func (s *RewriteService) GetConfig() model.RewriteConfig {
 	return s.engine.GetConfig()
+}
+
+// ReloadFromStore reapplies the rewrite config saved on disk.
+func (s *RewriteService) ReloadFromStore() error {
+	cfg, err := s.store.LoadRewriteConfig()
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.engine.SetConfig(cfg)
+	s.mu.Unlock()
+	if s.bus != nil {
+		s.bus.Emit("rewrite:updated", cfg)
+	}
+	return nil
 }
 
 // SetGlobalEnabled toggles the master rewrite switch.
@@ -325,7 +352,44 @@ type MCPFolderView struct {
 	Items []model.RewriteRule `json:"items"`
 }
 
+// StageRewriteBodyFile persists a dropped body file inside the app data directory
+// and returns the resulting local path for RewriteBodyBinary rules.
+func (s *RewriteService) StageRewriteBodyFile(fileName string, contentBase64 string) (string, error) {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(contentBase64))
+	if err != nil {
+		return "", fmt.Errorf("invalid base64 payload: %w", err)
+	}
+	base := filepath.Base(strings.TrimSpace(fileName))
+	if base == "" || base == "." || base == string(filepath.Separator) {
+		base = "body.bin"
+	}
+	root := os.TempDir()
+	if s.store != nil && strings.TrimSpace(s.store.DataDir()) != "" {
+		root = s.store.DataDir()
+	}
+	dir := filepath.Join(root, "rewrite-bodies")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	target := filepath.Join(dir, fmt.Sprintf("%d-%s", time.Now().UnixMilli(), base))
+	if err := os.WriteFile(target, raw, 0o644); err != nil {
+		return "", err
+	}
+	return target, nil
+}
+
 func (s *RewriteService) commitLocked(cfg model.RewriteConfig) (model.RewriteConfig, error) {
+	if s.entitlement != nil {
+		enabled := 0
+		for _, r := range cfg.Rules {
+			if r.IsEnabled {
+				enabled++
+			}
+		}
+		if err := s.entitlement.CheckQuota(entitlement.QuotaRewriteActiveRules, enabled); err != nil {
+			return s.engine.GetConfig(), err
+		}
+	}
 	s.engine.SetConfig(cfg)
 	if err := s.store.SaveRewriteConfig(cfg); err != nil {
 		return cfg, err

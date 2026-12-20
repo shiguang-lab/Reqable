@@ -27,6 +27,11 @@ cd frontend && npm install && npm run build
 cd .. && go test -count=1 ./... && go build -o askable .
 ```
 
+桌面端默认连接 `https://askable.shiguanglab.com`，可用 `SHIGUANG_ASKABLE_ORIGIN` 覆盖。云同步、更新检查、崩溃日志和使用统计都走这个服务。
+
+推送 `v*` 标签后，GitHub Actions 会发布 macOS、Windows 和 Linux 安装包。Askable 服务仓库的 `v*` 标签会发布 `ghcr.io/shiguang-lab/askable-service`。
+
+
 `scripts/dev.sh` 会拉起 Vite(127.0.0.1:3005)，再以 `FRONTEND_DEVSERVER_URL` 启动 Go 应用：
 Wails 的 AssetServer 会把页面请求代理到 Vite，前端保存即热更新，无需重新构建或重启；
 Go 源码变更由脚本轮询检测，自动重编译并重启进程。

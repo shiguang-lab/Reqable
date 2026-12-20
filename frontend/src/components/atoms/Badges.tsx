@@ -39,13 +39,24 @@ export function methodColor(method: string): string {
 /** HTTP method colors as shown in Askable's method dropdown. */
 export function selectMethodColor(method: string): string {
   switch (method.toUpperCase()) {
-    case 'GET': return '#89ca72';
-    case 'POST': return '#daa956';
-    case 'PUT': return '#607fea';
-    case 'PATCH': return '#c668a9';
-    case 'DELETE': return '#d44539';
-    case 'OPTIONS': return '#bba9f1';
-    default: return 'var(--text-primary)';
+    case 'GET':
+      return '#89ca72';
+    case 'POST':
+      return '#daa956';
+    case 'PUT':
+      return '#607fea';
+    case 'PATCH':
+      return '#c668a9';
+    case 'DELETE':
+      return '#d44539';
+    case 'HEAD':
+      return '#5ec8c0';
+    case 'OPTIONS':
+      return '#bba9f1';
+    case 'ANY':
+      return 'var(--text-primary)';
+    default:
+      return 'var(--text-primary)';
   }
 }
 
@@ -179,6 +190,58 @@ export const MediaIcon: React.FC<{
   }
 };
 
+const APP_LOGO_PALETTE = [
+  '#2563eb', // blue
+  '#0d9488', // teal
+  '#7c3aed', // violet
+  '#db2777', // pink
+  '#d97706', // amber
+  '#059669', // emerald
+  '#4f46e5', // indigo
+  '#dc2626', // red
+  '#0284c7', // sky
+  '#9333ea', // purple
+];
+
+function formatAppLogoPlaceholder(label: string): { text: string; bg: string } {
+  const trimmed = label.trim();
+  if (!trimmed) {
+    return { text: '?', bg: APP_LOGO_PALETTE[0] };
+  }
+
+  let hash = 0;
+  const lower = trimmed.toLowerCase();
+  for (let i = 0; i < lower.length; i += 1) {
+    hash = (hash * 31 + lower.charCodeAt(i)) >>> 0;
+  }
+  const bg = APP_LOGO_PALETTE[hash % APP_LOGO_PALETTE.length];
+
+  const firstChar = Array.from(trimmed)[0] ?? '';
+  if (firstChar.charCodeAt(0) > 127) {
+    return { text: firstChar, bg };
+  }
+
+  const parts = trimmed.split(/[\s._-]+/).filter((p) => p.length > 0);
+  if (parts.length >= 2) {
+    const a = parts[0].replace(/[^a-zA-Z0-9]/g, '')[0] ?? parts[0][0];
+    const b = parts[1].replace(/[^a-zA-Z0-9]/g, '')[0] ?? parts[1][0];
+    if (a && b) {
+      return { text: (a + b).toUpperCase(), bg };
+    }
+  }
+
+  const camelMatches = trimmed.match(/[A-Z]/g);
+  if (camelMatches && camelMatches.length >= 2) {
+    const first = trimmed[0].toUpperCase();
+    const second = camelMatches[0] === first ? camelMatches[1] : camelMatches[0];
+    return { text: first + second, bg };
+  }
+
+  const alnum = trimmed.replace(/[^a-zA-Z0-9]/g, '');
+  const shortText = (alnum || trimmed).slice(0, 2).toUpperCase();
+  return { text: shortText, bg };
+}
+
 export const AppRealIcon: React.FC<{ icon?: string; name?: string; size?: number }> = ({
   icon,
   name,
@@ -194,6 +257,39 @@ export const AppRealIcon: React.FC<{ icon?: string; name?: string; size?: number
         sx={{ flexShrink: 0, borderRadius: '3px', objectFit: 'contain' }}
         draggable={false}
       />
+    );
+  }
+  if (icon && icon.startsWith('text:')) {
+    const label = icon.slice('text:'.length).trim() || name || '';
+    const { text, bg } = formatAppLogoPlaceholder(label);
+    const isSingle = Array.from(text).length <= 1;
+    const fontSize = isSingle
+      ? Math.max(8, Math.round(size * 0.58))
+      : Math.max(7, Math.round(size * 0.44));
+    return (
+      <Box
+        component="span"
+        sx={{
+          display: 'inline-flex',
+          flexShrink: 0,
+          alignItems: 'center',
+          justifyContent: 'center',
+          width: size,
+          height: size,
+          borderRadius: '4px',
+          backgroundColor: bg,
+          color: '#ffffff',
+          fontSize: `${fontSize}px`,
+          fontWeight: 700,
+          lineHeight: 1,
+          letterSpacing: isSingle ? 0 : '-0.03em',
+          userSelect: 'none',
+          boxShadow: 'inset 0 0 0 1px rgba(255, 255, 255, 0.16)',
+        }}
+        aria-hidden="true"
+      >
+        {text}
+      </Box>
     );
   }
   return (

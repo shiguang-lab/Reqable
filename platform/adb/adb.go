@@ -205,6 +205,95 @@ func InspectDevice(adbPath, serial string, caPEM []byte) (CertStatus, error) {
 	return status, nil
 }
 
+// InstallResult is the outcome of pushing a user CA onto a device.
+type InstallResult struct {
+	Device    Device `json:"device"`
+	AdbPath   string `json:"adbPath"`
+	RemoteCER string `json:"remoteCer"`
+	Proxy     string `json:"proxy,omitempty"`
+	Message   string `json:"message"`
+}
+
+// InstallUserCert pushes the Askable CA to the device and opens the system cert
+// installer. It does not set a global HTTP proxy or adb reverse.
+// Android still requires a one-tap confirm in CertInstaller (no silent install without root).
+func InstallUserCert(adbPath, serial string, caPEM []byte, proxyPort int) (InstallResult, error) {
+	devices, path, err := ListDevices(adbPath)
+	if err != nil {
+		return InstallResult{}, err
+	}
+	var device Device
+	found := false
+	for _, d := range devices {
+		if serial != "" {
+			if d.Serial == serial {
+				device = d
+				found = true
+				break
+			}
+			continue
+		}
+		if d.State == "device" {
+			device = d
+			found = true
+			break
+		}
+	}
+	if !found {
+		return InstallResult{AdbPath: path}, fmt.Errorf("未找到 Android 设备")
+	}
+	if device.State != "device" {
+		return InstallResult{Device: device, AdbPath: path}, fmt.Errorf("设备未就绪: %s", device.State)
+	}
+	block, _ := pem.Decode(caPEM)
+	if block == nil {
+		return InstallResult{Device: device, AdbPath: path}, fmt.Errorf("无效的 CA 证书")
+	}
+	_ = proxyPort
+
+	tmp, err := os.MkdirTemp("", "askable-android-ca-")
+	if err != nil {
+		return InstallResult{Device: device, AdbPath: path}, err
+	}
+	defer os.RemoveAll(tmp)
+
+	pemPath := filepath.Join(tmp, "askable-ca.crt")
+	cerPath := filepath.Join(tmp, "askable-ca.cer")
+	if err := os.WriteFile(pemPath, caPEM, 0o644); err != nil {
+		return InstallResult{Device: device, AdbPath: path}, err
+	}
+	if err := os.WriteFile(cerPath, block.Bytes, 0o644); err != nil {
+		return InstallResult{Device: device, AdbPath: path}, err
+	}
+
+	remoteCRT := "/sdcard/Download/askable-ca.crt"
+	remoteCER := "/sdcard/Download/askable-ca.cer"
+	if _, err := run(path, nil, "-s", device.Serial, "push", pemPath, remoteCRT); err != nil {
+		return InstallResult{Device: device, AdbPath: path}, fmt.Errorf("推送证书失败: %w", err)
+	}
+	if _, err := run(path, nil, "-s", device.Serial, "push", cerPath, remoteCER); err != nil {
+		return InstallResult{Device: device, AdbPath: path}, fmt.Errorf("推送证书失败: %w", err)
+	}
+
+	// Prefer CertInstaller; fall back to security settings if the OEM blocks file://.
+	_, _ = run(path, nil, "-s", device.Serial, "shell", "am", "start",
+		"-n", "com.android.certinstaller/.CertInstallerMain",
+		"-a", "android.intent.action.VIEW",
+		"-t", "application/x-x509-ca-cert",
+		"-d", "file://"+remoteCER,
+	)
+	_, _ = run(path, nil, "-s", device.Serial, "shell", "am", "start",
+		"-a", "android.settings.SECURITY_SETTINGS",
+	)
+
+	return InstallResult{
+		Device:    device,
+		AdbPath:   path,
+		RemoteCER: remoteCER,
+		Message:   "证书已推送到 Download/askable-ca.cer。请在手机上打开「设置 → 安全 → 加密与凭据 → 安装证书 → CA 证书」完成安装；不会修改手机全局代理。",
+	}, nil
+}
+
 // SubjectHashOld returns OpenSSL subject_hash_old used by Android CA filenames.
 func SubjectHashOld(caPEM []byte) (string, error) {
 	block, _ := pem.Decode(caPEM)

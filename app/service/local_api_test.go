@@ -6,10 +6,62 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/askable/askable/engine/model"
 )
+
+func TestLocalAPIMasksRewriteSecretsWhenEnabled(t *testing.T) {
+	c, err := NewContainer(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewContainer: %v", err)
+	}
+	t.Cleanup(c.Shutdown)
+	grantPlanForTest(t, c.Entitlement, "ultra")
+	api := &LocalAPI{Rewrite: c.RewriteService, Entitlement: c.Entitlement, Settings: c.SettingsService}
+
+	body, _ := json.Marshal(map[string]any{
+		"name": "secret-rule",
+		"url":  "https://api.example.com/*",
+		"action": map[string]any{
+			"type": 3,
+			"modifies": []map[string]any{
+				{
+					"id":        "m1",
+					"type":      4,
+					"isEnabled": true,
+					"modify":    map[string]any{"name": "Cookie", "value": "sid=api-secret"},
+				},
+			},
+		},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/capture/rewrite/create", bytes.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:4321"
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	if !api.Serve(w, req) || w.Code != http.StatusOK {
+		t.Fatalf("create status=%d body=%s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "api-secret") {
+		t.Fatalf("create response still contains secret: %s", w.Body.String())
+	}
+	var created model.RewriteRule
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	stored, ok := c.RewriteService.GetRuleByID(created.ID)
+	if !ok || stored.Action.Modifies[0].Modify.Value != "sid=api-secret" {
+		t.Fatalf("stored rewrite was mutated: %+v", stored)
+	}
+
+	listReq := httptest.NewRequest(http.MethodGet, "/capture/rewrite/list", nil)
+	listReq.RemoteAddr = "127.0.0.1:4321"
+	listW := httptest.NewRecorder()
+	if !api.Serve(listW, listReq) || strings.Contains(listW.Body.String(), "api-secret") {
+		t.Fatalf("list response still contains secret: %s", listW.Body.String())
+	}
+}
 
 func TestLocalAPIRewriteCRUD(t *testing.T) {
 	dir := t.TempDir()
@@ -29,6 +81,7 @@ func TestLocalAPIRewriteCRUD(t *testing.T) {
 			r = httptest.NewRequest(method, path, bytes.NewReader(b))
 			r.Header.Set("Content-Type", "application/json")
 		}
+		r.RemoteAddr = "127.0.0.1:4321"
 		w := httptest.NewRecorder()
 		if !api.Serve(w, r) {
 			t.Fatalf("route not handled: %s %s", method, path)

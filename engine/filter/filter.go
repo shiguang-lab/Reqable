@@ -4,12 +4,44 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/askable/askable/engine/model"
 )
 
+var (
+	filterRegexCache      sync.Map
+	filterRegexCacheCount atomic.Int64
+)
+
+func compileFilterRegexp(expr string) (*regexp.Regexp, error) {
+	if v, ok := filterRegexCache.Load(expr); ok {
+		return v.(*regexp.Regexp), nil
+	}
+	re, err := regexp.Compile(expr)
+	if err != nil {
+		return nil, err
+	}
+	if filterRegexCacheCount.Load() > 2048 {
+		filterRegexCache = sync.Map{}
+		filterRegexCacheCount.Store(0)
+	}
+	filterRegexCache.Store(expr, re)
+	filterRegexCacheCount.Add(1)
+	return re, nil
+}
+
+// BodyLoader lazily loads offloaded (reqBodyText, respBodyText) for a record during deep/body search.
+type BodyLoader func(rec *model.TrafficRecord) (reqBodyText string, respBodyText string)
+
 // MatchRecord evaluates whether rec satisfies all active criteria in query (logical AND across groups).
 func MatchRecord(rec *model.TrafficRecord, query model.FilterQuery) bool {
+	return MatchRecordWithBody(rec, query, nil)
+}
+
+// MatchRecordWithBody evaluates query against rec, using loadBody lazily only if a body-scope condition is checked.
+func MatchRecordWithBody(rec *model.TrafficRecord, query model.FilterQuery, loadBody BodyLoader) bool {
 	if rec == nil {
 		return false
 	}
@@ -146,7 +178,7 @@ func MatchRecord(rec *model.TrafficRecord, query model.FilterQuery) bool {
 	}
 
 	if kw := strings.TrimSpace(query.QuickKeyword); kw != "" {
-		if !matchScope(rec, model.ScopeAll, kw, false, false, "contains", false) {
+		if !matchScope(rec, model.ScopeAll, kw, false, false, "contains", false, loadBody) {
 			return false
 		}
 	}
@@ -155,7 +187,7 @@ func MatchRecord(rec *model.TrafficRecord, query model.FilterQuery) bool {
 		if !cond.Enabled {
 			continue
 		}
-		if !matchCondition(rec, cond) {
+		if !matchCondition(rec, cond, loadBody) {
 			return false
 		}
 	}
@@ -197,7 +229,7 @@ func matchDomainSelection(rec *model.TrafficRecord, selection string) bool {
 	return prefix == "/" || rec.Path == prefix || strings.HasPrefix(rec.Path, prefix+"/")
 }
 
-func matchCondition(rec *model.TrafficRecord, cond model.SearchCondition) bool {
+func matchCondition(rec *model.TrafficRecord, cond model.SearchCondition, loadBody BodyLoader) bool {
 	if len(cond.Values) > 0 {
 		switch cond.Scope {
 		case model.ScopeMethod:
@@ -220,7 +252,7 @@ func matchCondition(rec *model.TrafficRecord, cond model.SearchCondition) bool {
 	if strings.TrimSpace(cond.Pattern) == "" {
 		return true
 	}
-	matched := matchScope(rec, cond.Scope, cond.Pattern, cond.Regex, cond.CaseSensitive, cond.Operator, cond.DeepSearch)
+	matched := matchScope(rec, cond.Scope, cond.Pattern, cond.Regex, cond.CaseSensitive, cond.Operator, cond.DeepSearch, loadBody)
 	if isNegatedOperator(cond.Operator) {
 		return !matched
 	}
@@ -245,7 +277,14 @@ func headerValue(headers []model.HeaderEntry, key string) string {
 	return ""
 }
 
-func matchScope(rec *model.TrafficRecord, scope model.SearchScope, pattern string, isRegex, caseSensitive bool, operator string, deepSearch bool) bool {
+func resolveBodyTexts(rec *model.TrafficRecord, loadBody BodyLoader) (string, string) {
+	if rec.BlobLength > 0 && loadBody != nil && rec.ReqBodyText == "" && rec.RespBodyText == "" && (rec.ReqBodySize > 0 || rec.RespBodySize > 0) {
+		return loadBody(rec)
+	}
+	return rec.ReqBodyText, rec.RespBodyText
+}
+
+func matchScope(rec *model.TrafficRecord, scope model.SearchScope, pattern string, isRegex, caseSensitive bool, operator string, deepSearch bool, loadBody BodyLoader) bool {
 	switch scope {
 	case model.ScopeURL:
 		return evalPattern(rec.URL, pattern, isRegex, caseSensitive, operator)
@@ -268,20 +307,23 @@ func matchScope(rec *model.TrafficRecord, scope model.SearchScope, pattern strin
 	case model.ScopeReqHeaders:
 		return headersMatch(rec.ReqHeaders, pattern, isRegex, caseSensitive, operator)
 	case model.ScopeReqBody:
-		return evalPattern(rec.ReqBodyText, pattern, isRegex, caseSensitive, operator)
+		reqText, _ := resolveBodyTexts(rec, loadBody)
+		return evalPattern(reqText, pattern, isRegex, caseSensitive, operator)
 	case model.ScopeRespType:
 		return evalPattern(rec.ContentType, pattern, isRegex, caseSensitive, operator) ||
 			evalPattern(string(rec.MediaCategory), pattern, isRegex, caseSensitive, operator)
 	case model.ScopeRespHeaders:
 		return headersMatch(rec.RespHeaders, pattern, isRegex, caseSensitive, operator)
 	case model.ScopeRespBody:
-		return evalPattern(rec.RespBodyText, pattern, isRegex, caseSensitive, operator)
+		_, respText := resolveBodyTexts(rec, loadBody)
+		return evalPattern(respText, pattern, isRegex, caseSensitive, operator)
 	case model.ScopeHeaders:
 		return headersMatch(rec.ReqHeaders, pattern, isRegex, caseSensitive, operator) ||
 			headersMatch(rec.RespHeaders, pattern, isRegex, caseSensitive, operator)
 	case model.ScopeBody:
-		return evalPattern(rec.ReqBodyText, pattern, isRegex, caseSensitive, operator) ||
-			evalPattern(rec.RespBodyText, pattern, isRegex, caseSensitive, operator)
+		reqText, respText := resolveBodyTexts(rec, loadBody)
+		return evalPattern(reqText, pattern, isRegex, caseSensitive, operator) ||
+			evalPattern(respText, pattern, isRegex, caseSensitive, operator)
 	case model.ScopeHighlight:
 		return evalPattern(rec.Highlight, pattern, isRegex, caseSensitive, operator)
 	case model.ScopeInterceptor:
@@ -310,9 +352,12 @@ func matchScope(rec *model.TrafficRecord, scope model.SearchScope, pattern strin
 		}
 		if deepSearch || operator != "" {
 			if headersMatch(rec.ReqHeaders, pattern, isRegex, caseSensitive, operator) ||
-				headersMatch(rec.RespHeaders, pattern, isRegex, caseSensitive, operator) ||
-				evalPattern(rec.ReqBodyText, pattern, isRegex, caseSensitive, operator) ||
-				evalPattern(rec.RespBodyText, pattern, isRegex, caseSensitive, operator) {
+				headersMatch(rec.RespHeaders, pattern, isRegex, caseSensitive, operator) {
+				return true
+			}
+			reqText, respText := resolveBodyTexts(rec, loadBody)
+			if evalPattern(reqText, pattern, isRegex, caseSensitive, operator) ||
+				evalPattern(respText, pattern, isRegex, caseSensitive, operator) {
 				return true
 			}
 		}
@@ -355,7 +400,7 @@ func evalPattern(haystack, pattern string, isRegex, caseSensitive bool, operator
 		if !caseSensitive {
 			expr = "(?i)" + expr
 		}
-		re, err := regexp.Compile(expr)
+		re, err := compileFilterRegexp(expr)
 		if err != nil {
 			return false
 		}
@@ -366,7 +411,7 @@ func evalPattern(haystack, pattern string, isRegex, caseSensitive bool, operator
 		if !caseSensitive {
 			expr = "(?i)" + expr
 		}
-		re, err := regexp.Compile(expr)
+		re, err := compileFilterRegexp(expr)
 		if err != nil {
 			return false
 		}

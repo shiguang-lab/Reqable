@@ -6,7 +6,7 @@ import type { SxProps, Theme } from '@mui/material/styles';
 import { Scrollbar } from './scrollbar';
 
 interface TabsContextValue {
-  value: string;
+  value: string | false;
   setValue: (value: string) => void;
 }
 
@@ -19,7 +19,7 @@ function useTabsContext(component: string): TabsContextValue {
 }
 
 export interface TabsProps {
-  value?: string;
+  value?: string | false;
   defaultValue?: string;
   onValueChange?: (value: string) => void;
   className?: string;
@@ -69,13 +69,22 @@ export const TabsList: React.FC<React.HTMLAttributes<HTMLDivElement>> = ({
       onChange={(_, next: string) => setValue(next)}
       variant="standard"
       scrollButtons={false}
-      slotProps={{ indicator: { sx: { display: 'none' } } }}
+      slotProps={{
+        indicator: {
+          sx: {
+            height: '2px',
+            backgroundColor: 'var(--accent)',
+            borderRadius: '1px',
+            transition: 'left 180ms cubic-bezier(0.4, 0, 0.2, 1), width 180ms cubic-bezier(0.4, 0, 0.2, 1)',
+          },
+        },
+      }}
       sx={{
         minHeight: 0,
         display: 'inline-flex',
         alignItems: 'center',
         overflow: 'visible',
-        '& .MuiTabs-flexContainer': { gap: '2px', alignItems: 'center' },
+        '& .MuiTabs-flexContainer': { gap: '8px', alignItems: 'center' },
       }}
     >
       {triggers.map((trigger, index) => (
@@ -84,23 +93,21 @@ export const TabsList: React.FC<React.HTMLAttributes<HTMLDivElement>> = ({
           value={trigger.props.value}
           label={trigger.props.children}
           sx={{
-            height: 30,
-            minHeight: 30,
+            height: 34,
+            minHeight: 34,
             minWidth: 0,
-            padding: '0 8px',
+            padding: '0 10px',
             fontSize: 'var(--fs-base)',
             fontWeight: 400,
             lineHeight: 1,
             letterSpacing: 0,
             textTransform: 'none',
             color: 'var(--text-secondary)',
-            borderBottom: '2px solid transparent',
             transition: 'color 150ms',
             '&:hover': { color: 'var(--text-primary)' },
             '&.Mui-selected': {
               color: 'var(--text-primary)',
               fontWeight: 500,
-              borderBottomColor: 'var(--accent)',
             },
           }}
         />

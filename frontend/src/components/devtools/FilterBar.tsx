@@ -69,6 +69,7 @@ export interface ColumnOption {
   label: string;
 }
 
+/** Align with official Reqable header context-menu groups. */
 export const HEADER_PRIMARY_COLUMNS: ColumnOption[] = [
   { id: 'sequence', label: 'ID' },
   { id: 'icon', label: '图标' },
@@ -77,7 +78,7 @@ export const HEADER_PRIMARY_COLUMNS: ColumnOption[] = [
   { id: 'url', label: 'URL' },
 ];
 
-export const HEADER_SECONDARY_COLUMNS: ColumnOption[] = [
+export const HEADER_CORE_COLUMNS: ColumnOption[] = [
   { id: 'method', label: '方法' },
   { id: 'statusCode', label: '状态码' },
   { id: 'protocol', label: '协议' },
@@ -89,29 +90,34 @@ export const HEADER_SECONDARY_COLUMNS: ColumnOption[] = [
   { id: 'proxy', label: '代理' },
   { id: 'hasRewriteHit', label: '拦截器' },
   { id: 'device', label: '设备' },
+];
+
+export const HEADER_APP_COLUMNS: ColumnOption[] = [
   { id: 'appName', label: '应用程序' },
   { id: 'appId', label: '应用ID' },
   { id: 'note', label: '备注' },
 ];
 
+/** @deprecated Prefer HEADER_CORE_COLUMNS + HEADER_APP_COLUMNS (official grouping). */
+export const HEADER_SECONDARY_COLUMNS: ColumnOption[] = [
+  ...HEADER_CORE_COLUMNS,
+  ...HEADER_APP_COLUMNS,
+];
+
+/** Align with official docs: 服务器IP/端口 + 本机IP/端口. */
 export const ADDRESS_COLUMN_OPTIONS: ColumnOption[] = [
   { id: 'remoteAddr', label: '服务器IP' },
   { id: 'serverPort', label: '服务器端口' },
-  { id: 'serverAddr', label: '服务器地址' },
-  { id: 'clientIp', label: '客户端IP' },
-  { id: 'clientPort', label: '客户端端口' },
-  { id: 'clientAddr', label: '客户端地址' },
+  { id: 'clientIp', label: '本机IP' },
+  { id: 'clientPort', label: '本机端口' },
 ];
 
+/** Align with official docs: 请求开始/结束 + 响应开始/结束. */
 export const TIME_COLUMN_OPTIONS: ColumnOption[] = [
-  { id: 'startTime', label: '开始时间' },
-  { id: 'endTime', label: '结束时间' },
-  { id: 'dnsMs', label: 'DNS耗时' },
-  { id: 'connectMs', label: '连接耗时' },
-  { id: 'tlsMs', label: 'TLS耗时' },
-  { id: 'sendMs', label: '发送耗时' },
-  { id: 'waitMs', label: '等待耗时' },
-  { id: 'receiveMs', label: '接收耗时' },
+  { id: 'startTime', label: '请求开始' },
+  { id: 'reqEndTime', label: '请求结束' },
+  { id: 'respStartTime', label: '响应开始' },
+  { id: 'endTime', label: '响应结束' },
 ];
 
 export const SIZE_COLUMN_OPTIONS: ColumnOption[] = [
@@ -120,43 +126,38 @@ export const SIZE_COLUMN_OPTIONS: ColumnOption[] = [
   { id: 'respSize', label: '响应体大小' },
 ];
 
+/**
+ * Builtin request-header columns — exact official submenu defaults:
+ * Content-Encoding / Content-Length / Content-Type +「管理头部」.
+ */
 export const COMMON_REQ_HEADER_COLUMNS: string[] = [
-  'Accept',
-  'Accept-Encoding',
-  'Accept-Language',
-  'Authorization',
-  'Cache-Control',
-  'Connection',
+  'Content-Encoding',
   'Content-Length',
   'Content-Type',
-  'Cookie',
-  'Host',
-  'Origin',
-  'Referer',
-  'User-Agent',
-  'X-Requested-With',
 ];
 
+/**
+ * Builtin response-header columns — exact list from official docs screenshot
+ * (column_01.png): Cache-Control … Vary +「管理头部」.
+ */
 export const COMMON_RESP_HEADER_COLUMNS: string[] = [
-  'Access-Control-Allow-Origin',
   'Cache-Control',
   'Connection',
-  'Content-Disposition',
   'Content-Encoding',
   'Content-Length',
   'Content-Type',
   'Date',
   'ETag',
-  'Expires',
-  'Location',
+  'Keep-Alive',
+  'Last-Modified',
   'Server',
-  'Set-Cookie',
-  'Transfer-Encoding',
+  'Vary',
 ];
 
 export const COLUMN_OPTIONS: ColumnOption[] = [
   ...HEADER_PRIMARY_COLUMNS,
-  ...HEADER_SECONDARY_COLUMNS,
+  ...HEADER_CORE_COLUMNS,
+  ...HEADER_APP_COLUMNS,
   ...ADDRESS_COLUMN_OPTIONS,
   ...TIME_COLUMN_OPTIONS,
   ...SIZE_COLUMN_OPTIONS,
