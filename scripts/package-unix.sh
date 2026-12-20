@@ -30,7 +30,7 @@ if [[ "$GOOS_NAME" == "windows" ]]; then
   exit 0
 fi
 
-CGO_ENABLED=1 GOOS=linux GOARCH="$ARCH" go build -ldflags="$LDFLAGS" -o "$BIN" .
+CGO_ENABLED=1 GOOS=linux GOARCH="$ARCH" go build -tags gtk3 -ldflags="$LDFLAGS" -o "$BIN" .
 TAR="$OUT/Askable-${VERSION}-linux-${ARCH}.tar.gz"
 rm -f "$TAR"
 tar -C "$OUT" -czf "$TAR" askable
