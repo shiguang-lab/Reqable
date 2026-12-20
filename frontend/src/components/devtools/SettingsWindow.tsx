@@ -488,7 +488,7 @@ export const SettingsWindow: React.FC = () => {
               更新提示
             </Box>
             <Box sx={{ mt: '4px', mb: '8px', fontSize: 'var(--fs-sm)', color: 'var(--text-secondary)' }}>
-              报告有新版本更新时是否进行提示。
+              发现新版本时自动下载，并提示重启安装。选择不提示后，仍可从菜单手动检查更新。
             </Box>
             <Select
               value={prefs.updateChannel || 'all'}

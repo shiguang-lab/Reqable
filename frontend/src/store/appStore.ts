@@ -762,6 +762,10 @@ interface AppState {
   setShortcutsModalOpen: (open: boolean) => void;
   updateAvailable: boolean;
   updateDownload: string;
+  updateModalOpen: boolean;
+  updateStatus: import('../types/models').UpdateStatus;
+  setUpdateModalOpen: (open: boolean) => void;
+  applyUpdateStatus: (status: import('../types/models').UpdateStatus) => void;
   quickbarToggles: Record<string, boolean>;
   toggleQuickbarFeature: (id: string, label: string) => void;
 
@@ -1211,6 +1215,15 @@ export const useAppStore = create<AppState>((set, get) => ({
   shortcutsModalOpen: false,
   updateAvailable: false,
   updateDownload: '',
+  updateModalOpen: false,
+  updateStatus: { phase: 'idle', current: '', percent: 0, message: '', canInstall: false, prompt: false },
+  setUpdateModalOpen: (open) => set({ updateModalOpen: open }),
+  applyUpdateStatus: (status) => set({
+    updateStatus: status,
+    updateAvailable: status.phase === 'available' || status.phase === 'downloading' || status.phase === 'downloaded' || status.phase === 'installing',
+    updateDownload: status.download || '',
+    updateModalOpen: status.prompt ? true : get().updateModalOpen,
+  }),
   quickbarToggles: {},
   interceptionConfig: ensureSSLProxyProfiles({
     sslProxyingEnabled: true,
@@ -1423,6 +1436,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         noteTrialExpiry(snap, (msg) => get().showToast(msg));
       }
     });
+    api.onEvent('update:status', (status: import('../types/models').UpdateStatus) => {
+      if (status?.phase) get().applyUpdateStatus(status);
+    });
     api.onEvent('update:available', (info: { download?: string; updateAvailable?: boolean }) => {
       if (info?.updateAvailable) {
         set({ updateAvailable: true, updateDownload: info.download || '' });
@@ -1431,10 +1447,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     api.onEvent('cloud:synced', () => {
       void import('./workspaceStore').then((mod) => mod.useWorkspaceStore.getState().loadWorkspace());
     });
-    void api.checkUpdate().then((info) => {
-      if (info.updateAvailable === 'true') {
-        set({ updateAvailable: true, updateDownload: info.download || '' });
-      }
+    void api.getUpdateStatus().then((status) => {
+      if (status?.phase) get().applyUpdateStatus(status);
     }).catch(() => {});
     api.onEvent('report:received', (ev: { payload?: unknown }) => {
       const nowStr = new Date().toLocaleTimeString('zh-CN', { hour12: false });

@@ -452,7 +452,40 @@ func (s *PlatformService) CheckUpdate() map[string]string {
 		"message":         info.Message,
 		"updateAvailable": available,
 		"sha256":          info.SHA256,
+		"notes":           info.Notes,
 	}
+}
+
+// GetUpdateStatus returns the in-app update state.
+func (s *PlatformService) GetUpdateStatus() UpdateStatus {
+	if s.cloud == nil {
+		return UpdateStatus{Phase: "idle", Current: s.AppVersion()}
+	}
+	return s.cloud.GetUpdateStatus()
+}
+
+// DownloadUpdate downloads and verifies the newer desktop package.
+func (s *PlatformService) DownloadUpdate() UpdateStatus {
+	if s.cloud == nil {
+		return UpdateStatus{Phase: "error", Current: s.AppVersion(), Message: "更新服务不可用。"}
+	}
+	return s.cloud.DownloadUpdate()
+}
+
+// InstallUpdate replaces the installed app and relaunches it.
+func (s *PlatformService) InstallUpdate() (UpdateStatus, error) {
+	if s.cloud == nil {
+		return UpdateStatus{Phase: "error", Current: s.AppVersion(), Message: "更新服务不可用。"}, fmt.Errorf("更新服务不可用")
+	}
+	return s.cloud.InstallUpdate()
+}
+
+// DismissUpdatePrompt hides the automatic update dialog for this version.
+func (s *PlatformService) DismissUpdatePrompt() UpdateStatus {
+	if s.cloud == nil {
+		return UpdateStatus{Phase: "idle", Current: s.AppVersion()}
+	}
+	return s.cloud.DismissUpdatePrompt()
 }
 
 func (s *PlatformService) caPath() string {

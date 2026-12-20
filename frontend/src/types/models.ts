@@ -910,6 +910,19 @@ export interface AppPrefs {
   uploadUsageStats?: boolean;
 }
 
+export interface UpdateStatus {
+  phase: string;
+  current: string;
+  latest?: string;
+  notes?: string;
+  download?: string;
+  sha256?: string;
+  percent: number;
+  message: string;
+  canInstall: boolean;
+  prompt: boolean;
+}
+
 export interface RestHTTPInput {
   method: string;
   url: string;

@@ -74,6 +74,7 @@ type UpdateInfo struct {
 	Message         string `json:"message"`
 	UpdateAvailable bool   `json:"updateAvailable"`
 	SHA256          string `json:"sha256,omitempty"`
+	Notes           string `json:"notes,omitempty"`
 }
 
 type cloudSyncState struct {
@@ -129,6 +130,7 @@ type CloudService struct {
 	bus         *eventbus.Bus
 	origin      string
 	http        *http.Client
+	updates     *updateRuntime
 }
 
 // NewCloudService constructs the desktop cloud client.
@@ -352,9 +354,6 @@ func (s *CloudService) CheckUpdate() UpdateInfo {
 	if channel == "" {
 		channel = "all"
 	}
-	if channel == "none" {
-		return UpdateInfo{Current: current, Message: "已关闭更新提示。当前版本 " + current + "。"}
-	}
 	queryChannel := "stable"
 	if channel == "all" {
 		queryChannel = "all"
@@ -376,6 +375,7 @@ func (s *CloudService) CheckUpdate() UpdateInfo {
 		SHA256          string `json:"sha256"`
 		UpdateAvailable bool   `json:"updateAvailable"`
 		Message         string `json:"message"`
+		Notes           string `json:"notes"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&payload); err != nil || resp.StatusCode != http.StatusOK {
 		return UpdateInfo{Current: current, Message: "更新服务返回异常。当前版本 " + current + "。"}
@@ -385,6 +385,7 @@ func (s *CloudService) CheckUpdate() UpdateInfo {
 		Latest:          payload.Latest,
 		Download:        payload.Download,
 		SHA256:          payload.SHA256,
+		Notes:           payload.Notes,
 		UpdateAvailable: payload.UpdateAvailable,
 	}
 	switch {
@@ -395,6 +396,7 @@ func (s *CloudService) CheckUpdate() UpdateInfo {
 	default:
 		info.Message = "当前已是最新版本 " + current + "。"
 	}
+	s.applyCheckResult(info, false)
 	if info.UpdateAvailable && s.bus != nil {
 		s.bus.Emit("update:available", info)
 	}
@@ -449,7 +451,7 @@ func (s *CloudService) StartupReport() {
 			"plan":    plan,
 		})
 	}
-	_ = s.CheckUpdate()
+	s.startUpdateLoop()
 }
 
 func (s *CloudService) flushPendingCrash() {

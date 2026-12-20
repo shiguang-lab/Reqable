@@ -80,6 +80,7 @@ import {
 import { AccessTokenModal, ReportInboxModal, ReverseProxyModal } from './components/devtools/FeatureModals';
 import { AccountModal } from './components/devtools/AccountModal';
 import { UpgradeModal } from './components/devtools/UpgradeModal';
+import { UpdateModal } from './components/devtools/UpdateModal';
 import { CompareModal } from './components/devtools/CompareModal';
 import {
   EnvironmentMenuButton,
@@ -178,7 +179,8 @@ export function App() {
   const setCommunityModalOpen = useAppStore((s) => s.setCommunityModalOpen);
   const setShortcutsModalOpen = useAppStore((s) => s.setShortcutsModalOpen);
   const updateAvailable = useAppStore((s) => s.updateAvailable);
-  const updateDownload = useAppStore((s) => s.updateDownload);
+  const updateStatus = useAppStore((s) => s.updateStatus);
+  const setUpdateModalOpen = useAppStore((s) => s.setUpdateModalOpen);
   const quickbarToggles = useAppStore((s) => s.quickbarToggles);
   const toggleQuickbarFeature = useAppStore((s) => s.toggleQuickbarFeature);
   const interceptionConfig = useAppStore((s) => s.interceptionConfig);
@@ -374,15 +376,21 @@ export function App() {
 
         switch (id) {
           case 'app.checkUpdate': {
+            useAppStore.getState().applyUpdateStatus({
+              phase: 'checking',
+              current: useAppStore.getState().updateStatus.current,
+              percent: 0,
+              message: '正在检查更新。',
+              canInstall: false,
+              prompt: false,
+            });
+            useAppStore.getState().setUpdateModalOpen(true);
             const info = await api.checkUpdate();
-            const lines = [info.message];
-            if (info.latest) lines.push(`最新版本：${info.latest}`);
-            if (info.sha256) lines.push(`SHA-256：${info.sha256}`);
-            showInfo('检查更新', lines);
-            if (info.updateAvailable === 'true') {
-              useAppStore.setState({ updateAvailable: true, updateDownload: info.download || '' });
-              if (info.download) await api.openExternalURL(info.download);
+            let status = await api.getUpdateStatus();
+            if (info.updateAvailable === 'true' && status.phase !== 'downloaded' && status.phase !== 'downloading') {
+              status = await api.downloadUpdate();
             }
+            useAppStore.getState().applyUpdateStatus({ ...status, prompt: true });
             break;
           }
           case 'app.preferences':
@@ -2694,15 +2702,10 @@ export function App() {
             {updateAvailable && (
               <ButtonBase
                 type="button"
-                onClick={() => {
-                  if (updateDownload) void api.openExternalURL(updateDownload);
-                  else void api.checkUpdate().then((info) => {
-                    if (info.download) void api.openExternalURL(info.download);
-                  });
-                }}
+                onClick={() => setUpdateModalOpen(true)}
                 sx={{ cursor: 'pointer', borderRadius: '0.25rem', px: '0.375rem', py: '0.125rem', fontSize: 'var(--fs-sm)', fontWeight: 500, color: 'var(--warn-yellow)', '&:hover': { backgroundColor: 'var(--bg-hover)' } }}
               >
-                新版本
+                {updateStatus.phase === 'downloading' ? `下载 ${updateStatus.percent || 0}%` : updateStatus.phase === 'downloaded' ? '安装更新' : '新版本'}
               </ButtonBase>
             )}
             <Tooltip>
@@ -2760,6 +2763,7 @@ export function App() {
         <SettingsModal />
         <AccountModal />
         <UpgradeModal />
+        <UpdateModal />
         <CommandPaletteModal />
         <MCPClientsModal />
         <ReverseProxyModal />
