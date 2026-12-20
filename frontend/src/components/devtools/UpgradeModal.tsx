@@ -248,6 +248,7 @@ export const UpgradeModal: React.FC = () => {
       setPendingOrder(null);
       return;
     }
+    void refreshEntitlementSnapshot();
     setPendingOrder(null);
     const nextTier =
       availableTiers.find((t) => t === (prompt.requiredPlan === 'ultra' ? 'ultra' : 'pro')) ||
@@ -391,11 +392,57 @@ export const UpgradeModal: React.FC = () => {
 
         <Scrollbar ref={scrollViewportRef} scrollX={false} defer={false} sx={{ flex: 1, minHeight: 0 }}>
           <Box sx={{ px: '22px', pt: '6px', pb: '18px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
+            {snap.source === 'trial' && (
+              <Box sx={{ fontSize: 12.5, lineHeight: 1.6, color: 'var(--text-secondary)' }}>
+                当前为 Pro 试用，购买后按所选套餐生效
+              </Box>
+            )}
+
             {showReason && (
               <Box sx={{ fontSize: 12.5, lineHeight: 1.6, color: 'var(--text-secondary)' }}>
                 {prompt.reason === 'quota_exceeded'
                   ? `「${label}」已达当前套餐上限 ${prompt.limit ?? ''}，开通${PLAN_TITLES[prompt.requiredPlan === 'ultra' ? 'ultra' : 'pro']}后即可解除限制。`
                   : `「${label}」需要 ${PLAN_TITLES[prompt.requiredPlan === 'ultra' ? 'ultra' : 'pro']}，选择套餐即可解锁。`}
+              </Box>
+            )}
+
+            {snap.plan === 'free' && (
+              <Box sx={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                <ButtonBase
+                  type="button"
+                  disabled={!authState.authenticated || !snap.trialEligible}
+                  onClick={() => {
+                    if (!authState.authenticated) {
+                      close();
+                      setAccountModalOpen(true);
+                      return;
+                    }
+                    void api
+                      .startBillingTrial()
+                      .then(async () => {
+                        await refreshEntitlementSnapshot();
+                        showToast('Pro 试用已开始');
+                        close();
+                      })
+                      .catch((err) => {
+                        showToast(err instanceof Error ? err.message : '无法开始试用', { variant: 'error' });
+                      });
+                  }}
+                  sx={{
+                    height: 36,
+                    borderRadius: '8px',
+                    border: '1px solid var(--accent)',
+                    color: 'var(--accent)',
+                    fontSize: 13.5,
+                    fontWeight: 600,
+                    opacity: authState.authenticated && !snap.trialEligible ? 0.55 : 1,
+                  }}
+                >
+                  {authState.authenticated ? '开始 30 天试用' : '登录后开始 30 天试用'}
+                </ButtonBase>
+                {authState.authenticated && !snap.trialEligible && snap.trialReason && (
+                  <Box sx={{ fontSize: 12, color: 'var(--text-secondary)' }}>{snap.trialReason}</Box>
+                )}
               </Box>
             )}
 

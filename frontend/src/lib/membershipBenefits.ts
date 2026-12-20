@@ -68,11 +68,21 @@ function mcpDaily(plan: SubscriptionPlan, snapshot: EntitlementSnapshot): number
   return quotaOf(snapshot, 'mcp.daily_calls', fallback);
 }
 
+function trialActive(snapshot: EntitlementSnapshot): boolean {
+  return snapshot.source === 'trial' && planOf(snapshot) === 'pro';
+}
+
+function unlockedBadge(snapshot: EntitlementSnapshot, unlocked: boolean, locked: string): string {
+  if (!unlocked) return locked;
+  return trialActive(snapshot) ? '试用中' : '已解锁';
+}
+
 export function membershipBenefits(snapshot: EntitlementSnapshot): MembershipBenefit[] {
   const plan = planOf(snapshot);
   const paid = PLAN_RANK[plan] >= PLAN_RANK.pro;
   const ultra = plan === 'ultra';
   const devices = deviceLimit(plan, snapshot);
+  const trial = trialActive(snapshot);
   const advanced = featureOn(snapshot, 'proxy.turbo_mode', paid);
   const reflection = featureOn(snapshot, 'grpc.reflection', paid);
   const stream = featureOn(snapshot, 'grpc.stream', ultra);
@@ -95,7 +105,7 @@ export function membershipBenefits(snapshot: EntitlementSnapshot): MembershipBen
         ? '极速模式、自定义限速、数据脱敏与多窗口已解锁'
         : '极速模式、自定义限速、数据脱敏与多窗口',
       unlocked: advanced,
-      badge: advanced ? '已解锁' : 'Pro 专享',
+      badge: unlockedBadge(snapshot, advanced, 'Pro 专享'),
       requiredPlan: 'pro',
     },
     {
@@ -105,15 +115,15 @@ export function membershipBenefits(snapshot: EntitlementSnapshot): MembershipBen
         ? '重写、脚本、断点、网关、集合与环境不设上限'
         : '免费版保留重写、脚本、集合等基础配额',
       unlocked: unlimitedRewrite(plan, snapshot),
-      badge: unlimitedRewrite(plan, snapshot) ? '已解锁' : 'Pro 专享',
+      badge: unlockedBadge(snapshot, unlimitedRewrite(plan, snapshot), 'Pro 专享'),
       requiredPlan: 'pro',
     },
     {
       id: 'devices',
       title: '多设备',
-      desc: devices > 1 ? `最多 ${devices} 台设备同时登录` : '当前可登录 1 台设备',
+      desc: devices > 1 ? `最多 ${devices} 台设备同时登录` : trial ? '试用期间可登录 1 台设备' : '当前可登录 1 台设备',
       unlocked: devices > 1,
-      badge: devices > 1 ? '已解锁' : 'Pro 专享',
+      badge: devices > 1 ? unlockedBadge(snapshot, true, 'Pro 专享') : trial ? '试用仅 1 台' : 'Pro 专享',
       requiredPlan: 'pro',
       action: 'devices',
     },
@@ -126,7 +136,7 @@ export function membershipBenefits(snapshot: EntitlementSnapshot): MembershipBen
           ? '无限 proto，并支持 gRPC Reflection'
           : 'Unary 调用，最多导入 3 个 proto',
       unlocked: reflection,
-      badge: reflection ? '已解锁' : 'Pro 专享',
+      badge: unlockedBadge(snapshot, reflection, 'Pro 专享'),
       requiredPlan: 'pro',
     },
     {
@@ -134,7 +144,7 @@ export function membershipBenefits(snapshot: EntitlementSnapshot): MembershipBen
       title: '完整工具箱',
       desc: toolbox ? '27 项工具全部可用，含 HMAC、AES、RSA 与 JWT' : '基础编解码可用，高级加解密需 Pro',
       unlocked: toolbox,
-      badge: toolbox ? '已解锁' : 'Pro 专享',
+      badge: unlockedBadge(snapshot, toolbox, 'Pro 专享'),
       requiredPlan: 'pro',
     },
     {
@@ -147,7 +157,7 @@ export function membershipBenefits(snapshot: EntitlementSnapshot): MembershipBen
             ? `调试历史保留 ${days} 天，支持定时重放，HAR 导出不限`
             : `调试历史保留 ${days} 天，HAR 单次最多 ${har} 条`,
       unlocked: replayLoop || days < 0 || days > 14,
-      badge: replayLoop || days < 0 || days > 14 ? '已解锁' : 'Pro 专享',
+      badge: unlockedBadge(snapshot, replayLoop || days < 0 || days > 14, 'Pro 专享'),
       requiredPlan: 'pro',
     },
     {
@@ -159,7 +169,7 @@ export function membershipBenefits(snapshot: EntitlementSnapshot): MembershipBen
           ? `每日 ${mcpCalls} 次，可读取流量并发送 REST`
           : `只读查询，每日 ${mcpCalls} 次`,
       unlocked: mcpWrite || mcpFull,
-      badge: mcpWrite || mcpFull ? '已解锁' : 'Pro 专享',
+      badge: unlockedBadge(snapshot, mcpWrite || mcpFull, 'Pro 专享'),
       requiredPlan: 'pro',
     },
     {
@@ -181,14 +191,26 @@ export function membershipFooter(snapshot: EntitlementSnapshot): string {
   if (plan === 'ultra') {
     return `Ultra 已解锁全量 MCP、LocalAPI、流式调试与高性能压测，最多 ${deviceLimit(plan, snapshot)} 台设备`;
   }
+  if (trialActive(snapshot)) {
+    return `Pro 试用已解锁本地高级调试与无限配额，最多 1 台设备。到期后恢复免费版`;
+  }
   if (plan === 'pro') {
     return `Pro 已解锁本地高级调试与无限配额，最多 ${deviceLimit(plan, snapshot)} 台设备。Ultra 另含全量 MCP、LocalAPI 与流式调试`;
   }
   return '升级 Pro 可解锁高级调试、无限配额和多设备；Ultra 另含全量 MCP、LocalAPI 与流式调试';
 }
 
-export function planBadgeLabel(plan: SubscriptionPlan): string {
+export function planBadgeLabel(plan: SubscriptionPlan, source?: string): string {
+  if (source === 'trial' && plan === 'pro') return 'Pro 试用';
   if (plan === 'ultra') return 'Ultra';
   if (plan === 'pro') return 'Pro';
   return '';
+}
+
+export function trialStatusLabel(snapshot: EntitlementSnapshot): string {
+  if (!trialActive(snapshot)) return '';
+  const days = snapshot.remainingDays ?? 0;
+  if (days > 0 && days <= 3) return `试用还剩 ${days} 天`;
+  if (days > 0) return `剩余 ${days} 天 · 到期后恢复免费版`;
+  return '到期后恢复免费版';
 }

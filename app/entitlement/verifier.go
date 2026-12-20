@@ -40,17 +40,19 @@ const DefaultRSAPublicJWK = `{"alg":"RS256","e":"AQAB","kid":"sg-auth-2026-01","
 
 // LicenseClaims represents the verified payload of a server-signed license_token or OAuth access_token.
 type LicenseClaims struct {
-	Issuer       string          `json:"iss"`
-	Audience     any             `json:"aud"`
-	Subject      string          `json:"sub"`
-	DeviceID     string          `json:"device_id,omitempty"`
-	Plan         string          `json:"plan,omitempty"`
-	Entitlements []string        `json:"entitlements,omitempty"`
-	Roles        []string        `json:"roles,omitempty"`
-	Features     map[string]bool `json:"features,omitempty"`
-	Quotas       map[string]int  `json:"quotas,omitempty"`
-	IssuedAt     int64           `json:"iat"`
-	ExpiresAt    int64           `json:"exp"`
+	Issuer        string          `json:"iss"`
+	Audience      any             `json:"aud"`
+	Subject       string          `json:"sub"`
+	DeviceID      string          `json:"device_id,omitempty"`
+	Plan          string          `json:"plan,omitempty"`
+	Source        string          `json:"source,omitempty"`
+	PlanExpiresAt int64           `json:"plan_expires_at,omitempty"`
+	Entitlements  []string        `json:"entitlements,omitempty"`
+	Roles         []string        `json:"roles,omitempty"`
+	Features      map[string]bool `json:"features,omitempty"`
+	Quotas        map[string]int  `json:"quotas,omitempty"`
+	IssuedAt      int64           `json:"iat"`
+	ExpiresAt     int64           `json:"exp"`
 }
 
 type tokenHeader struct {

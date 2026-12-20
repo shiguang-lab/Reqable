@@ -44,6 +44,7 @@ import type {
   BillingDeviceSeat,
   BillingOrder,
   BillingPlan,
+  BillingTrialStatus,
   EntitlementSnapshot,
   TrafficQueryResult,
   TrafficRecord,
@@ -1265,6 +1266,13 @@ export const api = {
   async removeBillingDevice(deviceId: string): Promise<void> {
     if (!isWailsEnv()) return;
     await Call.ByName('github.com/askable/askable/app/service.EntitlementService.RemoveDevice', deviceId);
+  },
+  async getBillingTrialStatus(): Promise<BillingTrialStatus> {
+    if (!isWailsEnv()) return { eligible: false, active: false, reasonText: '请先登录拾光账号' };
+    return (await Call.ByName('github.com/askable/askable/app/service.EntitlementService.GetTrialStatus')) as BillingTrialStatus;
+  },
+  async startBillingTrial(): Promise<EntitlementSnapshot> {
+    return (await Call.ByName('github.com/askable/askable/app/service.EntitlementService.StartTrial')) as EntitlementSnapshot;
   },
 
   // Events

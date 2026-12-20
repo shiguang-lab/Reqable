@@ -9,7 +9,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/askable/askable/app/entitlement"
@@ -60,6 +63,18 @@ type BillingDeviceSeat struct {
 	Current    bool   `json:"current"`
 }
 
+// BillingTrialStatus is the billing-service view of trial eligibility.
+type BillingTrialStatus struct {
+	Eligible      bool   `json:"eligible"`
+	Active        bool   `json:"active"`
+	Reason        string `json:"reason,omitempty"`
+	ReasonText    string `json:"reasonText,omitempty"`
+	Plan          string `json:"plan,omitempty"`
+	Source        string `json:"source,omitempty"`
+	DeviceID      string `json:"deviceId,omitempty"`
+	RemainingDays int    `json:"remainingDays"`
+}
+
 // EntitlementService exposes read-only subscription plan, feature flags, and quota usage to the UI.
 type EntitlementService struct {
 	mgr      *entitlement.Manager
@@ -69,6 +84,10 @@ type EntitlementService struct {
 	ws       *WorkspaceService
 	auth     *AuthService
 	client   *http.Client
+
+	trialMu sync.Mutex
+	trial   BillingTrialStatus
+	trialAt time.Time
 }
 
 // NewEntitlementService constructs an EntitlementService.
@@ -96,7 +115,29 @@ func (s *EntitlementService) GetSnapshot() entitlement.Snapshot {
 	if s == nil || s.mgr == nil {
 		return entitlement.NewManager("").Snapshot(nil)
 	}
-	return s.mgr.Snapshot(s.collectUsage())
+	snap := s.mgr.Snapshot(s.collectUsage())
+	loggedIn := s.auth != nil && strings.TrimSpace(s.auth.AccessToken()) != ""
+	if !loggedIn {
+		s.trialMu.Lock()
+		s.trial = BillingTrialStatus{}
+		s.trialAt = time.Time{}
+		s.trialMu.Unlock()
+		return snap
+	}
+	s.trialMu.Lock()
+	trial := s.trial
+	fresh := !s.trialAt.IsZero() && time.Since(s.trialAt) < 20*time.Second
+	s.trialMu.Unlock()
+	if !fresh {
+		if next, err := s.GetTrialStatus(); err == nil {
+			trial = next
+		} else if trial.ReasonText == "" {
+			trial.ReasonText = "暂时无法确认试用资格"
+		}
+	}
+	snap.TrialEligible = trial.Eligible
+	snap.TrialReason = trial.ReasonText
+	return snap
 }
 
 // EmitUpdated broadcasts the latest entitlement snapshot to frontend listeners.
@@ -203,6 +244,97 @@ func (s *EntitlementService) billingBaseAndToken(requireAuth bool) (string, stri
 		return "", "", errors.New("请先登录拾光账号")
 	}
 	return base, tok, nil
+}
+
+// GetTrialStatus fetches whether the signed-in account can start a Pro trial on this device.
+func (s *EntitlementService) GetTrialStatus() (BillingTrialStatus, error) {
+	base, tok, err := s.billingBaseAndToken(true)
+	if err != nil {
+		return BillingTrialStatus{}, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	endpoint := base + "/v1/trials?productId=askable&deviceId=" + url.QueryEscape(entitlement.DeviceID())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return BillingTrialStatus{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return BillingTrialStatus{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return BillingTrialStatus{}, fmt.Errorf("trial status HTTP %d", resp.StatusCode)
+	}
+	var out BillingTrialStatus
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&out); err != nil {
+		return BillingTrialStatus{}, err
+	}
+	s.trialMu.Lock()
+	s.trial = out
+	s.trialAt = time.Now()
+	s.trialMu.Unlock()
+	return out, nil
+}
+
+// StartTrial claims the one-time 30-day Pro trial and refreshes the desktop license.
+func (s *EntitlementService) StartTrial() (entitlement.Snapshot, error) {
+	base, tok, err := s.billingBaseAndToken(true)
+	if err != nil {
+		return entitlement.Snapshot{}, err
+	}
+	hostName, _ := os.Hostname()
+	body, _ := json.Marshal(map[string]string{
+		"productId":  "askable",
+		"deviceId":   entitlement.DeviceID(),
+		"deviceName": hostName,
+		"platform":   runtime.GOOS,
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/trials", bytes.NewReader(body))
+	if err != nil {
+		return entitlement.Snapshot{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return entitlement.Snapshot{}, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var fail struct {
+			ReasonText string `json:"reasonText"`
+			Error      string `json:"error"`
+		}
+		_ = json.Unmarshal(raw, &fail)
+		if fail.ReasonText != "" {
+			return entitlement.Snapshot{}, errors.New(fail.ReasonText)
+		}
+		if fail.Error != "" {
+			return entitlement.Snapshot{}, errors.New(fail.Error)
+		}
+		return entitlement.Snapshot{}, fmt.Errorf("start trial HTTP %d", resp.StatusCode)
+	}
+	var status BillingTrialStatus
+	if err := json.Unmarshal(raw, &status); err != nil {
+		return entitlement.Snapshot{}, err
+	}
+	s.trialMu.Lock()
+	s.trial = status
+	s.trialAt = time.Now()
+	s.trialMu.Unlock()
+	if s.auth != nil {
+		if _, err := s.auth.RefreshUserInfo(); err != nil {
+			return entitlement.Snapshot{}, err
+		}
+	}
+	s.EmitUpdated()
+	return s.GetSnapshot(), nil
 }
 
 // ListPlans fetches purchasable Askable plans from billing-service.

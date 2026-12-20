@@ -22,7 +22,7 @@ import {
   Zap,
 } from 'lucide-react';
 import shiguangLogoUrl from '../../assets/shiguang-logo.svg';
-import { membershipBenefits, membershipFooter, planBadgeLabel, type MembershipBenefitId } from '../../lib/membershipBenefits';
+import { membershipBenefits, membershipFooter, planBadgeLabel, trialStatusLabel, type MembershipBenefitId } from '../../lib/membershipBenefits';
 import { api } from '../../services/api';
 import { useAppStore } from '../../store/appStore';
 import type { BillingDeviceSeat } from '../../types/models';
@@ -81,7 +81,9 @@ export const AccountModal: React.FC = () => {
   const entitlementSnapshot = useAppStore((s) => s.entitlementSnapshot);
   const openUpgradePrompt = useAppStore((s) => s.openUpgradePrompt);
   const benefits = membershipBenefits(entitlementSnapshot);
-  const planBadge = planBadgeLabel(entitlementSnapshot.plan);
+  const planBadge = planBadgeLabel(entitlementSnapshot.plan, entitlementSnapshot.source);
+  const trialLabel = trialStatusLabel(entitlementSnapshot);
+  const refreshEntitlementSnapshot = useAppStore((s) => s.refreshEntitlementSnapshot);
   const startLogin = useAppStore((s) => s.startLogin);
   const cancelLogin = useAppStore((s) => s.cancelLogin);
   const loginWithPassword = useAppStore((s) => s.loginWithPassword);
@@ -102,6 +104,12 @@ export const AccountModal: React.FC = () => {
   const [syncStatus, setSyncStatus] = useState<{ lastSyncAt?: string; lastError?: string; bytes: number; quotaBytes: number; plan: string } | null>(null);
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncConflicts, setSyncConflicts] = useState<string[]>([]);
+  const [startingTrial, setStartingTrial] = useState(false);
+  useEffect(() => {
+    if (!open || !authState.authenticated) return;
+    void refreshEntitlementSnapshot();
+  }, [open, authState.authenticated, refreshEntitlementSnapshot]);
+
   useEffect(() => {
     if (!open || !authState.authenticated || activeTab !== 'devices') return;
     let cancelled = false;
@@ -303,6 +311,23 @@ export const AccountModal: React.FC = () => {
                         {planBadge}
                       </Box>
                     )}
+                    {entitlementSnapshot.source === 'trial' && (
+                      <Box
+                        component="span"
+                        sx={{
+                          flexShrink: 0,
+                          fontSize: '11px',
+                          fontWeight: 600,
+                          px: '6px',
+                          py: '1px',
+                          borderRadius: '4px',
+                          backgroundColor: 'color-mix(in srgb, var(--accent) 16%, transparent)',
+                          color: 'var(--accent)',
+                        }}
+                      >
+                        试用
+                      </Box>
+                    )}
                   </Box>
                   <Box
                     sx={{
@@ -410,9 +435,11 @@ export const AccountModal: React.FC = () => {
                             <Box sx={{ fontSize: '15px', fontWeight: 600, color: 'var(--text-primary)' }}>
                               {entitlementSnapshot.plan === 'ultra'
                                 ? 'Ultra 旗舰版'
-                                : entitlementSnapshot.plan === 'pro'
-                                  ? 'Pro 专业版'
-                                  : 'Free 免费版'}
+                                : entitlementSnapshot.source === 'trial'
+                                  ? 'Pro 试用'
+                                  : entitlementSnapshot.plan === 'pro'
+                                    ? 'Pro 专业版'
+                                    : 'Free 免费版'}
                             </Box>
                             {planBadge && (
                               <Box
@@ -447,13 +474,55 @@ export const AccountModal: React.FC = () => {
                             )}
                           </Box>
                           <Box sx={{ fontSize: '12.5px', color: 'var(--text-secondary)', mt: '4px' }}>
-                            {entitlementSnapshot.plan === 'free'
-                              ? `当前配额：重写 ${entitlementSnapshot.usage?.['rewrite.active_rules'] ?? 0}/${entitlementSnapshot.quotas?.['rewrite.active_rules'] ?? 3} · 脚本 ${entitlementSnapshot.usage?.['script.active_rules'] ?? 0}/${entitlementSnapshot.quotas?.['script.active_rules'] ?? 3} · 集合 ${entitlementSnapshot.usage?.['collection.items'] ?? 0}/${entitlementSnapshot.quotas?.['collection.items'] ?? 30}`
-                              : entitlementSnapshot.plan === 'pro'
-                                ? '已解锁全部本地高级调试与无限制规则'
-                                : '已解锁全量 MCP 自动化、LocalAPI 与流式调试'}
+                            {entitlementSnapshot.source === 'trial'
+                              ? trialLabel
+                              : entitlementSnapshot.plan === 'free'
+                                ? `当前配额：重写 ${entitlementSnapshot.usage?.['rewrite.active_rules'] ?? 0}/${entitlementSnapshot.quotas?.['rewrite.active_rules'] ?? 3} · 脚本 ${entitlementSnapshot.usage?.['script.active_rules'] ?? 0}/${entitlementSnapshot.quotas?.['script.active_rules'] ?? 3} · 集合 ${entitlementSnapshot.usage?.['collection.items'] ?? 0}/${entitlementSnapshot.quotas?.['collection.items'] ?? 30}`
+                                : entitlementSnapshot.plan === 'pro'
+                                  ? '已解锁全部本地高级调试与无限制规则'
+                                  : '已解锁全量 MCP 自动化、LocalAPI 与流式调试'}
                           </Box>
                         </Box>
+                        <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '8px' }}>
+                        {entitlementSnapshot.plan === 'free' && (
+                          <Box sx={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '6px', maxWidth: '180px' }}>
+                            <ButtonBase
+                              type="button"
+                              disabled={startingTrial || !entitlementSnapshot.trialEligible}
+                              onClick={() => {
+                                setStartingTrial(true);
+                                void api
+                                  .startBillingTrial()
+                                  .then(async () => {
+                                    await refreshEntitlementSnapshot();
+                                    showToast('Pro 试用已开始');
+                                  })
+                                  .catch((err) => {
+                                    showToast(err instanceof Error ? err.message : '无法开始试用', { variant: 'error' });
+                                  })
+                                  .finally(() => setStartingTrial(false));
+                              }}
+                              sx={{
+                                px: '14px',
+                                height: '32px',
+                                borderRadius: '6px',
+                                border: '1px solid var(--accent)',
+                                color: 'var(--accent)',
+                                fontSize: '13px',
+                                fontWeight: 500,
+                                opacity: startingTrial || !entitlementSnapshot.trialEligible ? 0.55 : 1,
+                                '&:hover': { backgroundColor: 'color-mix(in srgb, var(--accent) 12%, transparent)' },
+                              }}
+                            >
+                              {startingTrial ? '正在开始试用' : '开始 30 天试用'}
+                            </ButtonBase>
+                            {!entitlementSnapshot.trialEligible && entitlementSnapshot.trialReason && (
+                              <Box sx={{ fontSize: '11.5px', color: 'var(--text-secondary)', textAlign: 'right', lineHeight: 1.4 }}>
+                                {entitlementSnapshot.trialReason}
+                              </Box>
+                            )}
+                          </Box>
+                        )}
                         {entitlementSnapshot.plan !== 'ultra' && (
                           <ButtonBase
                             type="button"
@@ -480,6 +549,7 @@ export const AccountModal: React.FC = () => {
                             {entitlementSnapshot.plan === 'pro' ? '升级 Ultra' : '立即升级'}
                           </ButtonBase>
                         )}
+                        </Box>
                       </Box>
                     </Box>
 

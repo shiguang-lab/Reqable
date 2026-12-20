@@ -8,13 +8,18 @@ import (
 
 // Snapshot is the read-only entitlement state exposed to the frontend UI.
 type Snapshot struct {
-	Plan      Plan            `json:"plan"`
-	Verified  bool            `json:"verified"`
-	DeviceID  string          `json:"deviceId"`
-	ExpiresAt int64           `json:"expiresAt,omitempty"`
-	Features  map[string]bool `json:"features"`
-	Quotas    map[string]int  `json:"quotas"`
-	Usage     map[string]int  `json:"usage,omitempty"`
+	Plan          Plan            `json:"plan"`
+	Source        string          `json:"source,omitempty"`
+	Verified      bool            `json:"verified"`
+	DeviceID      string          `json:"deviceId"`
+	ExpiresAt     int64           `json:"expiresAt,omitempty"`
+	PlanExpiresAt int64           `json:"planExpiresAt,omitempty"`
+	RemainingDays int             `json:"remainingDays,omitempty"`
+	TrialEligible bool            `json:"trialEligible,omitempty"`
+	TrialReason   string          `json:"trialReason,omitempty"`
+	Features      map[string]bool `json:"features"`
+	Quotas        map[string]int  `json:"quotas"`
+	Usage         map[string]int  `json:"usage,omitempty"`
 }
 
 // Manager is the single backend source of truth for subscription plans, features, and quotas.
@@ -211,15 +216,55 @@ func (m *Manager) Snapshot(usage map[string]int) Snapshot {
 	if m.claims != nil {
 		exp = m.claims.ExpiresAt
 	}
-	return Snapshot{
-		Plan:      p.Plan,
-		Verified:  m.verified,
-		DeviceID:  DeviceID(),
-		ExpiresAt: exp,
-		Features:  p.Features,
-		Quotas:    p.Quotas,
-		Usage:     usage,
+	source := "free"
+	var planExp int64
+	if m.claims != nil {
+		source = licenseSource(*m.claims, p.Plan)
+		planExp = m.claims.PlanExpiresAt
 	}
+	remaining := 0
+	if source == "trial" && planExp > 0 {
+		remaining = remainingDays(m.now(), planExp)
+	}
+	return Snapshot{
+		Plan:          p.Plan,
+		Source:        source,
+		Verified:      m.verified,
+		DeviceID:      DeviceID(),
+		ExpiresAt:     exp,
+		PlanExpiresAt: planExp,
+		RemainingDays: remaining,
+		Features:      p.Features,
+		Quotas:        p.Quotas,
+		Usage:         usage,
+	}
+}
+
+func licenseSource(claims LicenseClaims, plan Plan) string {
+	switch strings.TrimSpace(claims.Source) {
+	case "trial", "paid", "free":
+		return claims.Source
+	}
+	if plan == PlanFree {
+		return "free"
+	}
+	return "paid"
+}
+
+func remainingDays(now time.Time, expUnix int64) int {
+	exp := time.Unix(expUnix, 0)
+	if !exp.After(now) {
+		return 0
+	}
+	d := exp.Sub(now)
+	days := int(d / (24 * time.Hour))
+	if d%(24*time.Hour) != 0 {
+		days++
+	}
+	if days < 1 {
+		return 1
+	}
+	return days
 }
 
 func tightenPolicy(base Policy, claims LicenseClaims) Policy {

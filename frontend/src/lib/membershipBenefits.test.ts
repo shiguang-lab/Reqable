@@ -67,4 +67,30 @@ describe('membershipBenefits', () => {
     expect(planBadgeLabel('ultra')).toBe('Ultra');
     expect(membershipFooter(snap('ultra', { quotas: { 'devices.max': 10 } }))).toContain('10 台');
   });
+
+  it('labels a pro trial and keeps ultra cards exclusive', () => {
+    const trial = snap('pro', {
+      source: 'trial',
+      remainingDays: 3,
+      quotas: { 'devices.max': 1 },
+      features: {
+        'proxy.turbo_mode': true,
+        'grpc.reflection': true,
+        'toolbox.advanced': true,
+        'replay.loop': true,
+        'mcp.write': true,
+        'grpc.stream': false,
+        'mcp.full': false,
+        'local_api.rewrite': false,
+        'report.server': false,
+        'replay.performance': false,
+      },
+    });
+    const benefits = membershipBenefits(trial);
+    expect(planBadgeLabel('pro', 'trial')).toBe('Pro 试用');
+    expect(benefits.find((item) => item.id === 'advanced')?.badge).toBe('试用中');
+    expect(benefits.find((item) => item.id === 'devices')?.badge).toBe('试用仅 1 台');
+    expect(benefits.find((item) => item.id === 'automation')?.badge).toBe('Ultra 专享');
+    expect(membershipFooter(trial)).toContain('1 台');
+  });
 });

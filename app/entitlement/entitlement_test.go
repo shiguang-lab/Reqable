@@ -191,6 +191,38 @@ func TestDesktopLicenseRequiresDeviceAndCannotWiden(t *testing.T) {
 	}
 }
 
+func TestTrialLicenseIsProWithOneDevice(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(t.TempDir())
+	m.Verifier().SetPublicKeys(map[string]ed25519.PublicKey{"k1": pub})
+	now := time.Now().Unix()
+	tok := signTestToken(t, priv, "k1", LicenseClaims{
+		Issuer: expectedIssuer, Audience: expectedAudience, Subject: "user-1",
+		DeviceID: DeviceID(), Plan: "pro", Source: "trial", PlanExpiresAt: now + 3*24*3600,
+		IssuedAt: now - 10, ExpiresAt: now + 3600,
+		Quotas: map[string]int{QuotaDevicesMax: 1},
+	})
+	if err := m.ApplyLicenseToken(tok); err != nil {
+		t.Fatalf("apply trial license: %v", err)
+	}
+	if m.Plan() != PlanPro {
+		t.Fatalf("trial should enforce pro, got %s", m.Plan())
+	}
+	if err := m.RequireFeature(FeatureLocalAPI); err == nil {
+		t.Fatal("trial must not unlock ultra features")
+	}
+	if m.QuotaLimit(QuotaDevicesMax) != 1 {
+		t.Fatalf("trial device quota = %d, want 1", m.QuotaLimit(QuotaDevicesMax))
+	}
+	snap := m.Snapshot(nil)
+	if snap.Source != "trial" || snap.RemainingDays != 3 || snap.PlanExpiresAt == 0 {
+		t.Fatalf("unexpected trial snapshot: %+v", snap)
+	}
+}
+
 func TestClampCustomThrottlingAndSSL(t *testing.T) {
 	cfg := model.DefaultInterceptionConfig()
 	cfg.Throttling = model.ThrottlingConfig{Enabled: true, LatencyMs: 42}

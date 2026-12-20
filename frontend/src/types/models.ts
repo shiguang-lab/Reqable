@@ -1244,12 +1244,28 @@ export type SubscriptionPlan = 'free' | 'pro' | 'ultra';
 
 export interface EntitlementSnapshot {
   plan: SubscriptionPlan;
+  source?: 'free' | 'trial' | 'paid' | string;
   verified: boolean;
   deviceId: string;
   expiresAt?: number;
+  planExpiresAt?: number;
+  remainingDays?: number;
+  trialEligible?: boolean;
+  trialReason?: string;
   features: Record<string, boolean>;
   quotas: Record<string, number>;
   usage?: Record<string, number>;
+}
+
+export interface BillingTrialStatus {
+  eligible: boolean;
+  active: boolean;
+  reason?: string;
+  reasonText?: string;
+  plan?: string;
+  source?: string;
+  deviceId?: string;
+  remainingDays?: number;
 }
 
 export interface UpgradePromptState {

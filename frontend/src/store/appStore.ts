@@ -46,6 +46,27 @@ import {
 } from '../lib/restHeaders';
 import { mergeHeaderRows, mergeScripts } from '../lib/collectionInherit';
 
+function noteTrialExpiry(snap: EntitlementSnapshot, showToast: (msg: string) => void) {
+  try {
+    if (snap.source === 'trial') {
+      localStorage.setItem('askable.planSource', 'trial');
+      localStorage.removeItem('askable.trialEndedToast');
+      return;
+    }
+    if (localStorage.getItem('askable.planSource') === 'trial' && snap.plan === 'free') {
+      localStorage.setItem('askable.planSource', 'free');
+      if (localStorage.getItem('askable.trialEndedToast') !== '1') {
+        localStorage.setItem('askable.trialEndedToast', '1');
+        showToast('试用已结束');
+      }
+      return;
+    }
+    if (snap.source) localStorage.setItem('askable.planSource', snap.source);
+  } catch {
+    // Ignore storage failures in restricted webviews.
+  }
+}
+
 export type RestBodyType =
   | 'none'
   | 'json'
@@ -1300,6 +1321,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       ),
       pendingBreakpoints: Array.isArray(pendingBreakpoints) ? pendingBreakpoints : [],
     });
+    noteTrialExpiry(entitlementSnapshot, (msg) => get().showToast(msg));
     await get().refreshTraffic();
     if (prefs.autoStartProxy && !proxyStatus.running) {
       try {
@@ -1398,6 +1420,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     api.onEvent('entitlement:updated', (snap: EntitlementSnapshot) => {
       if (snap && snap.plan) {
         set({ entitlementSnapshot: snap });
+        noteTrialExpiry(snap, (msg) => get().showToast(msg));
       }
     });
     api.onEvent('update:available', (info: { download?: string; updateAvailable?: boolean }) => {
@@ -3632,6 +3655,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       const snap = await api.getEntitlementSnapshot();
       set({ entitlementSnapshot: snap });
+      noteTrialExpiry(snap, (msg) => get().showToast(msg));
     } catch {
       // ignore
     }
