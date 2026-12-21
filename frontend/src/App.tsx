@@ -214,11 +214,16 @@ export function App() {
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [plusSpecOpen, setPlusSpecOpen] = useState(false);
   const [statusTipIndex, setStatusTipIndex] = useState(0);
+  const [railAvatarFailed, setRailAvatarFailed] = useState(false);
   const lastToastRef = useRef<{ message: string; variant: 'default' | 'error' }>({
     message: '',
     variant: 'default',
   });
   if (toast) lastToastRef.current = toast;
+
+  useEffect(() => {
+    setRailAvatarFailed(false);
+  }, [authState.user?.picture]);
 
   useEffect(() => {
     void init().then(() => void useWorkspaceStore.getState().loadWorkspace());
@@ -1180,11 +1185,13 @@ export function App() {
                       '&:hover': { filter: 'brightness(110%)' },
                     }}
                   >
-                    {authState.authenticated && authState.user?.picture ? (
+                    {authState.authenticated && authState.user?.picture && !railAvatarFailed ? (
                       <Box
                         component="img"
                         src={authState.user.picture}
                         alt={authState.user.name || '账户'}
+                        referrerPolicy="no-referrer"
+                        onError={() => setRailAvatarFailed(true)}
                         sx={{ width: '100%', height: '100%', objectFit: 'cover' }}
                       />
                     ) : authState.authenticated && authState.user ? (

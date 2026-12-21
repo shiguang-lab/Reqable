@@ -106,7 +106,11 @@ export const AccountModal: React.FC = () => {
   const [syncConflicts, setSyncConflicts] = useState<string[]>([]);
   const [startingTrial, setStartingTrial] = useState(false);
   useEffect(() => {
+    setAvatarFailed(false);
+  }, [authState.user?.picture]);
+  useEffect(() => {
     if (!open || !authState.authenticated) return;
+    void api.refreshAuthUserInfo().catch(() => {});
     void refreshEntitlementSnapshot();
   }, [open, authState.authenticated, refreshEntitlementSnapshot]);
 
@@ -249,6 +253,7 @@ export const AccountModal: React.FC = () => {
                     component="img"
                     src={user.picture}
                     alt={displayName}
+                    referrerPolicy="no-referrer"
                     onError={() => setAvatarFailed(true)}
                     sx={{
                       width: '44px',

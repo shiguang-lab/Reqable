@@ -71,9 +71,13 @@ type userInfoPayload struct {
 	LicenseToken      string   `json:"license_token"`
 }
 
+var errUserInfoUnauthorized = errors.New("userinfo unauthorized")
+
 // AuthService manages Shiguang OAuth 2.0 PKCE login, token refresh, and user profile state.
 type AuthService struct {
 	mu            sync.Mutex
+	refreshMu     sync.Mutex
+	persistMu     sync.Mutex
 	store         *storage.Store
 	bus           *eventbus.Bus
 	httpClient    *http.Client
@@ -83,9 +87,10 @@ type AuthService struct {
 	onFocusWindow func()
 	now           func() time.Time
 
-	session   storage.AuthSession
-	pending   *pendingAuth
-	lastError string
+	session      storage.AuthSession
+	sessionEpoch uint64
+	pending      *pendingAuth
+	lastError    string
 
 	entitlements         *entitlement.Manager
 	onEntitlementChanged func()
@@ -148,7 +153,7 @@ func (s *AuthService) AccessToken() string {
 	return s.session.AccessToken
 }
 
-// StartAutoRefresh periodically refreshes the user's OAuth session and entitlements every 6 hours.
+// StartAutoRefresh refreshes the user's OAuth session and entitlements on startup and every 6 hours.
 func (s *AuthService) StartAutoRefresh() {
 	s.refreshOnce.Do(func() {
 		stop := make(chan struct{})
@@ -156,6 +161,12 @@ func (s *AuthService) StartAutoRefresh() {
 		s.stopRefresh = stop
 		s.mu.Unlock()
 		go func() {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_, _ = s.RefreshUserInfo()
 			ticker := time.NewTicker(6 * time.Hour)
 			defer ticker.Stop()
 			for {
@@ -357,7 +368,7 @@ func (s *AuthService) LoginWithPassword(username, password string) (AuthState, e
 		return state, errors.New(msg)
 	}
 
-	user, lic := s.resolveUserWithLicense(ctx, tokens.AccessToken)
+	user, lic, _ := s.resolveUserWithLicense(ctx, tokens.AccessToken)
 	if tokens.LicenseToken != "" {
 		lic = tokens.LicenseToken
 	}
@@ -368,16 +379,18 @@ func (s *AuthService) LoginWithPassword(username, password string) (AuthState, e
 		ExpiresAt:    s.now().Add(time.Duration(tokens.ExpiresIn) * time.Second).Unix(),
 		User:         user,
 	}
-	if s.store != nil {
-		_ = s.store.SaveAuthSession(sess)
-	}
-
+	s.persistMu.Lock()
 	s.mu.Lock()
 	s.pending = nil
 	s.session = sess
+	s.sessionEpoch++
 	s.lastError = ""
 	state := s.stateLocked()
 	s.mu.Unlock()
+	if s.store != nil {
+		_ = s.store.SaveAuthSession(sess)
+	}
+	s.persistMu.Unlock()
 	s.syncEntitlements(sess.LicenseToken)
 	s.emitState(state)
 	return state, nil
@@ -478,7 +491,7 @@ func (s *AuthService) HandleCallbackURL(rawURL string) bool {
 		return true
 	}
 
-	user, lic := s.resolveUserWithLicense(ctx, tokens.AccessToken)
+	user, lic, _ := s.resolveUserWithLicense(ctx, tokens.AccessToken)
 	if tokens.LicenseToken != "" {
 		lic = tokens.LicenseToken
 	}
@@ -489,15 +502,17 @@ func (s *AuthService) HandleCallbackURL(rawURL string) bool {
 		ExpiresAt:    s.now().Add(time.Duration(tokens.ExpiresIn) * time.Second).Unix(),
 		User:         user,
 	}
-	if s.store != nil {
-		_ = s.store.SaveAuthSession(sess)
-	}
-
+	s.persistMu.Lock()
 	s.mu.Lock()
 	s.session = sess
+	s.sessionEpoch++
 	s.lastError = ""
 	state := s.stateLocked()
 	s.mu.Unlock()
+	if s.store != nil {
+		_ = s.store.SaveAuthSession(sess)
+	}
+	s.persistMu.Unlock()
 	s.syncEntitlements(sess.LicenseToken)
 	s.emitState(state)
 	return true
@@ -505,8 +520,14 @@ func (s *AuthService) HandleCallbackURL(rawURL string) bool {
 
 // RefreshUserInfo refreshes the access token if needed and reloads the user's profile.
 func (s *AuthService) RefreshUserInfo() (AuthState, error) {
+	// Serialize refreshes so rotating single-use refresh tokens are never consumed concurrently.
+	s.refreshMu.Lock()
+	defer s.refreshMu.Unlock()
+
 	s.mu.Lock()
 	sess := s.session
+	epoch := s.sessionEpoch
+	prevLic := sess.LicenseToken
 	s.mu.Unlock()
 
 	if sess.AccessToken == "" && sess.RefreshToken == "" {
@@ -516,41 +537,95 @@ func (s *AuthService) RefreshUserInfo() (AuthState, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	if sess.RefreshToken != "" && (sess.AccessToken == "" || s.now().Unix()+60 >= sess.ExpiresAt) {
+	refreshOnce := func() error {
 		tokens, err := s.refreshTokens(ctx, sess.RefreshToken)
 		if err != nil {
 			if strings.Contains(err.Error(), "invalid_grant") {
-				_ = s.clearSession()
-				return s.GetState(), err
+				s.mu.Lock()
+				stale := s.sessionEpoch != epoch
+				s.mu.Unlock()
+				if !stale {
+					_ = s.clearSession()
+				}
 			}
-			return s.GetState(), err
+			return err
 		}
 		sess.AccessToken = tokens.AccessToken
 		if tokens.RefreshToken != "" {
 			sess.RefreshToken = tokens.RefreshToken
 		}
 		sess.ExpiresAt = s.now().Add(time.Duration(tokens.ExpiresIn) * time.Second).Unix()
+		return nil
 	}
 
-	user, lic := s.resolveUserWithLicense(ctx, sess.AccessToken)
-	if user != nil {
-		sess.User = user
+	tokensRefreshed := false
+	if sess.RefreshToken != "" && (sess.AccessToken == "" || s.now().Unix()+60 >= sess.ExpiresAt) {
+		if err := refreshOnce(); err != nil {
+			return s.GetState(), err
+		}
+		tokensRefreshed = true
 	}
+
+	user, lic, userInfoErr := s.resolveUserWithLicense(ctx, sess.AccessToken)
+	if errors.Is(userInfoErr, errUserInfoUnauthorized) {
+		if !tokensRefreshed && sess.RefreshToken != "" {
+			if err := refreshOnce(); err != nil {
+				return s.GetState(), err
+			}
+			tokensRefreshed = true
+			user, lic, userInfoErr = s.resolveUserWithLicense(ctx, sess.AccessToken)
+		}
+		if errors.Is(userInfoErr, errUserInfoUnauthorized) {
+			s.mu.Lock()
+			stale := s.sessionEpoch != epoch
+			s.mu.Unlock()
+			if !stale {
+				_ = s.clearSession()
+			}
+			return s.GetState(), userInfoErr
+		}
+	}
+
+	userUpdated := false
+	if userInfoErr == nil && user != nil {
+		sess.User = user
+		userUpdated = true
+	} else if sess.User == nil && user != nil {
+		// Never overwrite an existing cached profile with an incomplete JWT fallback.
+		sess.User = user
+		userUpdated = true
+	}
+	licUpdated := false
 	if lic != "" {
 		sess.LicenseToken = lic
-	}
-	if s.store != nil {
-		_ = s.store.SaveAuthSession(sess)
+		licUpdated = lic != prevLic
 	}
 
+	if !tokensRefreshed && !userUpdated && !licUpdated {
+		return s.GetState(), userInfoErr
+	}
+
+	s.persistMu.Lock()
 	s.mu.Lock()
+	if s.sessionEpoch != epoch {
+		state := s.stateLocked()
+		s.mu.Unlock()
+		s.persistMu.Unlock()
+		return state, nil
+	}
 	s.session = sess
 	s.lastError = ""
 	state := s.stateLocked()
 	s.mu.Unlock()
-	s.syncEntitlements(sess.LicenseToken)
+	if s.store != nil {
+		_ = s.store.SaveAuthSession(sess)
+	}
+	s.persistMu.Unlock()
+	if tokensRefreshed || licUpdated {
+		s.syncEntitlements(sess.LicenseToken)
+	}
 	s.emitState(state)
-	return state, nil
+	return state, userInfoErr
 }
 
 // Logout revokes the refresh token (best-effort) and clears local credentials.
@@ -569,15 +644,18 @@ func (s *AuthService) Logout() error {
 
 func (s *AuthService) clearSession() error {
 	var err error
-	if s.store != nil {
-		err = s.store.ClearAuthSession()
-	}
+	s.persistMu.Lock()
 	s.mu.Lock()
 	s.session = storage.AuthSession{}
+	s.sessionEpoch++
 	s.pending = nil
 	s.lastError = ""
 	state := s.stateLocked()
 	s.mu.Unlock()
+	if s.store != nil {
+		err = s.store.ClearAuthSession()
+	}
+	s.persistMu.Unlock()
 	s.syncEntitlements("")
 	s.emitState(state)
 	return err
@@ -654,7 +732,7 @@ func (s *AuthService) revokeToken(ctx context.Context, token string) error {
 	return nil
 }
 
-func (s *AuthService) resolveUserWithLicense(ctx context.Context, accessToken string) (*storage.AuthUser, string) {
+func (s *AuthService) resolveUserWithLicense(ctx context.Context, accessToken string) (*storage.AuthUser, string, error) {
 	user := decodeJWTPayloadUser(accessToken)
 	// Strip unverified roles/entitlements unless the JWT signature is verified by entitlement.Verifier.
 	if user != nil {
@@ -686,12 +764,18 @@ func (s *AuthService) resolveUserWithLicense(ctx context.Context, accessToken st
 			PreferredUsername: info.PreferredUsername,
 			Picture:           info.Picture,
 			OrganizationID:    info.OrganizationID,
-		}), lic
+		}), lic, nil
 	}
-	if fetched, err := s.fetchDesktopLicense(ctx, accessToken); err == nil && fetched != "" {
-		return user, fetched
+	if err == nil && info.Subject == "" {
+		err = errors.New("userinfo missing subject")
 	}
-	return user, ""
+	if errors.Is(err, errUserInfoUnauthorized) {
+		return user, "", err
+	}
+	if fetched, licErr := s.fetchDesktopLicense(ctx, accessToken); licErr == nil && fetched != "" {
+		return user, fetched, err
+	}
+	return user, "", err
 }
 
 func (s *AuthService) fetchDesktopLicense(ctx context.Context, accessToken string) (string, error) {
@@ -731,7 +815,7 @@ func (s *AuthService) fetchDesktopLicense(ctx context.Context, accessToken strin
 }
 
 func (s *AuthService) resolveUser(ctx context.Context, accessToken string) *storage.AuthUser {
-	user, _ := s.resolveUserWithLicense(ctx, accessToken)
+	user, _, _ := s.resolveUserWithLicense(ctx, accessToken)
 	return user
 }
 
@@ -783,6 +867,9 @@ func (s *AuthService) fetchUserInfo(ctx context.Context, accessToken string) (us
 		return userInfoPayload{}, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return userInfoPayload{}, errUserInfoUnauthorized
+	}
 	if resp.StatusCode != http.StatusOK {
 		return userInfoPayload{}, fmt.Errorf("userinfo HTTP %d", resp.StatusCode)
 	}

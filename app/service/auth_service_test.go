@@ -8,7 +8,10 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/askable/askable/storage"
 )
@@ -168,5 +171,260 @@ func TestAuthServicePKCEFlowAndUserInfo(t *testing.T) {
 		if !strings.HasPrefix(u.Query().Get("return_to"), "/oauth/authorize?") {
 			t.Fatalf("target %q missing return_to=/oauth/authorize?..., got %q", target, u.Query().Get("return_to"))
 		}
+	}
+}
+
+func makeTestJWT(payloadJSON string) string {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"at+jwt"}`))
+	payload := base64.RawURLEncoding.EncodeToString([]byte(payloadJSON))
+	return header + "." + payload + ".sig"
+}
+
+func TestRefreshUserInfoPreservesProfileOnTransientFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/userinfo" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	store, err := storage.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	sess := storage.AuthSession{
+		AccessToken:  makeTestJWT(`{"sub":"user-123","name":"Bare Name"}`),
+		RefreshToken: "refresh-1",
+		ExpiresAt:    time.Now().Add(10 * time.Minute).Unix(),
+		User: &storage.AuthUser{
+			Subject:           "user-123",
+			Name:              "Yan Xianliang",
+			Email:             "yan@shiguanglab.com",
+			PreferredUsername: "yanxianliang",
+			Picture:           "https://static.shiguanglab.com/avatars/u1.png",
+		},
+	}
+	if err := store.SaveAuthSession(sess); err != nil {
+		t.Fatalf("SaveAuthSession: %v", err)
+	}
+	t.Cleanup(func() { _ = store.ClearAuthSession() })
+
+	svc := NewAuthService(store, nil, nil)
+	svc.authOrigin = srv.URL
+	if _, err := svc.RefreshUserInfo(); err == nil {
+		t.Fatal("expected transient userinfo error")
+	}
+	got := svc.GetState()
+	if !got.Authenticated || got.User == nil {
+		t.Fatalf("expected session to remain authenticated, got %+v", got)
+	}
+	if got.User.Picture != "https://static.shiguanglab.com/avatars/u1.png" || got.User.Email != "yan@shiguanglab.com" {
+		t.Fatalf("expected cached profile to be preserved, got %+v", got.User)
+	}
+	onDisk, err := store.LoadAuthSession()
+	if err != nil {
+		t.Fatalf("LoadAuthSession: %v", err)
+	}
+	if onDisk.User == nil || onDisk.User.Picture != "https://static.shiguanglab.com/avatars/u1.png" {
+		t.Fatalf("expected persisted profile to remain intact, got %+v", onDisk.User)
+	}
+}
+
+func TestRefreshUserInfoClearsExpiredSessionWithoutRefreshToken(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/userinfo" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	store, err := storage.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	sess := storage.AuthSession{
+		AccessToken: makeTestJWT(`{"sub":"user-123","name":"yanxianliang"}`),
+		ExpiresAt:   time.Now().Add(-time.Hour).Unix(),
+		User: &storage.AuthUser{
+			Subject: "user-123",
+			Name:    "yanxianliang",
+			Picture: "https://static.shiguanglab.com/avatars/u1.png",
+		},
+	}
+	if err := store.SaveAuthSession(sess); err != nil {
+		t.Fatalf("SaveAuthSession: %v", err)
+	}
+	t.Cleanup(func() { _ = store.ClearAuthSession() })
+
+	svc := NewAuthService(store, nil, nil)
+	svc.authOrigin = srv.URL
+	if _, err := svc.RefreshUserInfo(); err == nil {
+		t.Fatal("expected unauthorized error")
+	}
+	if svc.GetState().Authenticated {
+		t.Fatal("expected dead session without refresh token to be cleared")
+	}
+}
+
+func TestRefreshUserInfoRetriesRefreshOn401AndSerializesConcurrentRefreshes(t *testing.T) {
+	var refreshCalls atomic.Int32
+	var userinfoCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/userinfo":
+			userinfoCalls.Add(1)
+			if r.Header.Get("Authorization") != "Bearer "+makeTestJWT(`{"sub":"user-123","name":"Fresh"}`) {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sub":     "user-123",
+				"name":    "Yan Xianliang",
+				"picture": "https://static.shiguanglab.com/avatars/fresh.png",
+			})
+		case "/oauth/token":
+			time.Sleep(40 * time.Millisecond)
+			n := refreshCalls.Add(1)
+			if err := r.ParseForm(); err != nil {
+				t.Fatalf("parse form: %v", err)
+			}
+			if n > 1 || r.PostForm.Get("refresh_token") != "refresh-old" {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant"})
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  makeTestJWT(`{"sub":"user-123","name":"Fresh"}`),
+				"token_type":    "Bearer",
+				"expires_in":    900,
+				"refresh_token": "refresh-new",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	store, err := storage.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	sess := storage.AuthSession{
+		AccessToken:  makeTestJWT(`{"sub":"user-123","name":"Stale"}`),
+		RefreshToken: "refresh-old",
+		ExpiresAt:    time.Now().Add(10 * time.Minute).Unix(),
+		User: &storage.AuthUser{
+			Subject: "user-123",
+			Name:    "Stale",
+		},
+	}
+	if err := store.SaveAuthSession(sess); err != nil {
+		t.Fatalf("SaveAuthSession: %v", err)
+	}
+	t.Cleanup(func() { _ = store.ClearAuthSession() })
+
+	svc := NewAuthService(store, nil, nil)
+	svc.authOrigin = srv.URL
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 3)
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := svc.RefreshUserInfo()
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("unexpected concurrent refresh error: %v", err)
+		}
+	}
+
+	if got := refreshCalls.Load(); got != 1 {
+		t.Fatalf("refreshCalls = %d, want 1", got)
+	}
+	state := svc.GetState()
+	if !state.Authenticated || state.User == nil || state.User.Picture != "https://static.shiguanglab.com/avatars/fresh.png" {
+		t.Fatalf("expected refreshed avatar in state, got %+v", state)
+	}
+	onDisk, err := store.LoadAuthSession()
+	if err != nil {
+		t.Fatalf("LoadAuthSession: %v", err)
+	}
+	if onDisk.RefreshToken != "refresh-new" {
+		t.Fatalf("expected rotated refresh token persisted, got %q", onDisk.RefreshToken)
+	}
+}
+
+func TestRefreshUserInfoDoesNotResurrectLoggedOutSession(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/oauth/userinfo" {
+			close(started)
+			<-release
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sub":     "user-123",
+				"name":    "Yan Xianliang",
+				"picture": "https://static.shiguanglab.com/avatars/u1.png",
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	store, err := storage.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	sess := storage.AuthSession{
+		AccessToken:  makeTestJWT(`{"sub":"user-123","name":"Yan"}`),
+		RefreshToken: "refresh-1",
+		ExpiresAt:    time.Now().Add(10 * time.Minute).Unix(),
+		User:         &storage.AuthUser{Subject: "user-123", Name: "Yan"},
+	}
+	if err := store.SaveAuthSession(sess); err != nil {
+		t.Fatalf("SaveAuthSession: %v", err)
+	}
+	t.Cleanup(func() { _ = store.ClearAuthSession() })
+
+	svc := NewAuthService(store, nil, nil)
+	svc.authOrigin = srv.URL
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = svc.RefreshUserInfo()
+	}()
+	<-started
+	if err := svc.Logout(); err != nil {
+		t.Fatalf("Logout: %v", err)
+	}
+	close(release)
+	<-done
+
+	if svc.GetState().Authenticated {
+		t.Fatal("expected session to stay logged out after in-flight refresh")
+	}
+	onDisk, err := store.LoadAuthSession()
+	if err != nil {
+		t.Fatalf("LoadAuthSession: %v", err)
+	}
+	if onDisk.AccessToken != "" || onDisk.User != nil {
+		t.Fatalf("expected persisted session to stay cleared, got %+v", onDisk)
 	}
 }
