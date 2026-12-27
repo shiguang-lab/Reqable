@@ -19,25 +19,52 @@ type keychainTokens struct {
 	LicenseToken string `json:"licenseToken,omitempty"`
 }
 
+func deleteWindowsCredential(target string) {
+	targetPtr, err := syscall.UTF16PtrFromString(target)
+	if err != nil {
+		return
+	}
+	_, _, _ = procCredDelete.Call(uintptr(unsafe.Pointer(targetPtr)), credTypeGeneric, 0)
+	runtime.KeepAlive(targetPtr)
+}
+
+// saveAuthSecretsToKeychain stores refresh and license tokens in separate Credential Manager
+// entries so each gets the full Win32 2560-byte CRED_MAX_CREDENTIAL_BLOB_SIZE budget.
 func saveAuthSecretsToKeychain(account string, refreshToken, licenseToken string) bool {
 	if account == "" {
 		account = "default"
 	}
-	payload, err := json.Marshal(keychainTokens{
-		RefreshToken: refreshToken,
-		LicenseToken: licenseToken,
-	})
-	if err != nil {
-		return false
+	base := authCredTargetPrefix + account
+	ok := true
+	if strings.TrimSpace(refreshToken) != "" {
+		ok = writeWindowsCredential(base+"/refresh", account, refreshToken) && ok
+	} else {
+		deleteWindowsCredential(base + "/refresh")
 	}
-	return writeWindowsCredential(authCredTargetPrefix+account, account, string(payload))
+	if strings.TrimSpace(licenseToken) != "" {
+		ok = writeWindowsCredential(base+"/license", account, licenseToken) && ok
+	} else {
+		deleteWindowsCredential(base + "/license")
+	}
+	// Clean up any legacy combined entry once split entries are written cleanly.
+	if ok {
+		deleteWindowsCredential(base)
+	}
+	return ok
 }
 
 func loadAuthSecretsFromKeychain(account string) (refreshToken, licenseToken string, ok bool) {
 	if account == "" {
 		account = "default"
 	}
-	raw, found := readWindowsCredential(authCredTargetPrefix + account)
+	base := authCredTargetPrefix + account
+	rt, hasRT := readWindowsCredential(base + "/refresh")
+	lt, hasLT := readWindowsCredential(base + "/license")
+	if hasRT || hasLT {
+		return rt, lt, true
+	}
+	// Fallback: read legacy combined JSON entry created by older versions.
+	raw, found := readWindowsCredential(base)
 	if !found {
 		return "", "", false
 	}
@@ -52,10 +79,8 @@ func clearAuthSecretsFromKeychain(account string) {
 	if account == "" {
 		account = "default"
 	}
-	targetPtr, err := syscall.UTF16PtrFromString(authCredTargetPrefix + account)
-	if err != nil {
-		return
-	}
-	_, _, _ = procCredDelete.Call(uintptr(unsafe.Pointer(targetPtr)), credTypeGeneric, 0)
-	runtime.KeepAlive(targetPtr)
+	base := authCredTargetPrefix + account
+	deleteWindowsCredential(base + "/refresh")
+	deleteWindowsCredential(base + "/license")
+	deleteWindowsCredential(base)
 }

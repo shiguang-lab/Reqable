@@ -226,7 +226,12 @@ func NewContainer(dataDir string) (*Container, error) {
 		copiedDebugBlobs:   make(map[int64][2]int64),
 	}
 	c.reapplyEntitlements()
-	authSvc.SetEntitlementManager(entMgr, c.reapplyEntitlements)
+	authSvc.SetEntitlementManager(entMgr, func() {
+		c.reapplyEntitlements()
+		if c.CloudService != nil {
+			c.CloudService.ReconcileMCPQuotaAsync()
+		}
+	})
 	authSvc.StartAutoRefresh()
 	// Start the proxy only after entitlement clamps and the saved license are applied.
 	if prefs.ProxyEnabled || prefs.AutoStartProxy {

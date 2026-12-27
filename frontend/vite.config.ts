@@ -15,5 +15,18 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    chunkSizeWarningLimit: 900,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return;
+          if (id.includes('@codemirror') || id.includes('/codemirror/')) return 'codemirror-vendor';
+          if (id.includes('@mui/') || id.includes('@emotion/')) return 'mui-vendor';
+          if (id.includes('lucide-react')) return 'icons-vendor';
+          if (id.includes('@tanstack/')) return 'table-vendor';
+          if (id.includes('/react/') || id.includes('/react-dom/')) return 'react-vendor';
+        },
+      },
+    },
   },
 });

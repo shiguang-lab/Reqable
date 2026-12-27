@@ -574,6 +574,14 @@ func (s *CloudService) ConsumeRemoteMCPQuota() error {
 	return nil
 }
 
+// ReconcileMCPQuotaAsync triggers a best-effort background quota reconciliation (e.g. after token refresh).
+func (s *CloudService) ReconcileMCPQuotaAsync() {
+	if s == nil || !s.RemoteQuotaEnabled() {
+		return
+	}
+	go s.reconcileRemoteMCPQuota()
+}
+
 // reconcileRemoteMCPQuota exchanges today's usage with askable-service via max(serverUsed, clientUsed)
 // without consuming an extra call. Best-effort only (safe when offline).
 func (s *CloudService) reconcileRemoteMCPQuota() {
