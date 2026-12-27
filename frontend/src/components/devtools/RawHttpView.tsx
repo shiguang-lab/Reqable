@@ -8,6 +8,7 @@ import {
   useAppStore,
   type RestTabState,
 } from '../../store/appStore';
+import { useWorkspaceStore } from '../../store/workspaceStore';
 import type { RestRequestDefaults } from '../../types/models';
 import {
   formatRawHttpMessage,
@@ -135,7 +136,6 @@ export const RawHttpView: React.FC<{ tab: RestTabState }> = ({ tab }) => {
   const handleSave = async () => {
     if (tab.collectionFolder && tab.savedRequestId) {
       try {
-        const { useWorkspaceStore } = await import('../../store/workspaceStore');
         await useWorkspaceStore.getState().saveRequest({
           id: tab.savedRequestId,
           folder: tab.collectionFolder,
@@ -349,7 +349,6 @@ export const RawHttpView: React.FC<{ tab: RestTabState }> = ({ tab }) => {
 
       if (tab.autoSaveHistory !== false) {
         try {
-          const { useWorkspaceStore } = await import('../../store/workspaceStore');
           await useWorkspaceStore.getState().addRestHistory({
             id: '',
             at: Date.now(),

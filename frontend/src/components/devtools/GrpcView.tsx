@@ -280,7 +280,6 @@ export const GrpcView: React.FC<{ tab: RestTabState }> = ({ tab }) => {
   const handleSave = async () => {
     if (tab.collectionFolder && tab.savedRequestId) {
       try {
-        const { useWorkspaceStore } = await import('../../store/workspaceStore');
         await useWorkspaceStore.getState().saveRequest({
           id: tab.savedRequestId,
           folder: tab.collectionFolder,
@@ -616,7 +615,6 @@ export const GrpcView: React.FC<{ tab: RestTabState }> = ({ tab }) => {
     }
     if (tab.autoSaveHistory !== false) {
       try {
-        const { useWorkspaceStore } = await import('../../store/workspaceStore');
         await useWorkspaceStore.getState().addRestHistory({
           id: '',
           at: Date.now(),

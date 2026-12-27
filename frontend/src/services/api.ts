@@ -6,6 +6,7 @@ import {
   RewriteService,
   SettingsService,
 } from '../bindings/github.com/askable/askable/app/service/index.js';
+import { downloadText } from '../lib/download';
 import type {
   AndroidCertStatus,
   AndroidDevice,
@@ -733,7 +734,6 @@ export const api = {
   /** Write temp file and open with VS Code / Cursor / system editor. */
   async openInVSCode(content: string, fileName = 'script.py'): Promise<string> {
     if (!isWailsEnv()) {
-      const { downloadText } = await import('../store/workspaceStore');
       downloadText(content, fileName, 'text/x-python');
       return fileName;
     }
@@ -789,7 +789,6 @@ export const api = {
 
   async saveTextFile(defaultName: string, content: string): Promise<boolean> {
     if (!isWailsEnv()) {
-      const { downloadText } = await import('../store/workspaceStore');
       downloadText(content, defaultName, 'text/plain');
       return true;
     }
@@ -809,7 +808,6 @@ export const api = {
 
   async writeFileInDir(dir: string, filename: string, content: string): Promise<string> {
     if (!isWailsEnv()) {
-      const { downloadText } = await import('../store/workspaceStore');
       downloadText(content, filename, 'application/json');
       return filename;
     }
@@ -828,7 +826,6 @@ export const api = {
     anchor?: { x: number; y: number; w: number; h: number }
   ): Promise<void> {
     if (!isWailsEnv()) {
-      const { downloadText } = await import('../store/workspaceStore');
       downloadText(content, defaultName, 'application/json');
       return;
     }

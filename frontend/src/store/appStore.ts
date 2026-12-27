@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { api } from '../services/api';
+import { preloadBillingPlans } from '../lib/billingPlans';
 import { resolveRestProxy } from '../lib/restProxy';
 import { encodeUtf8Base64 } from '../lib/utf8Base64';
 import { activeWorkspaceEnvVars } from '../lib/workspaceEnv';
@@ -1357,9 +1358,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!shouldBindListeners) {
       return;
     }
-    void import('../components/devtools/UpgradeModal')
-      .then((m) => m.preloadBillingPlans())
-      .catch(() => {});
+    void preloadBillingPlans().catch(() => {});
 
     const scheduleTrafficRefresh = () => {
       if (trafficRefreshInFlight) {

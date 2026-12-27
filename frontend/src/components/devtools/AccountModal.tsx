@@ -25,6 +25,7 @@ import shiguangLogoUrl from '../../assets/shiguang-logo.svg';
 import { membershipBenefits, membershipFooter, planBadgeLabel, trialStatusLabel, type MembershipBenefitId } from '../../lib/membershipBenefits';
 import { api } from '../../services/api';
 import { useAppStore } from '../../store/appStore';
+import { useWorkspaceStore } from '../../store/workspaceStore';
 import type { BillingDeviceSeat } from '../../types/models';
 import { Button, Dialog, DialogContent, DialogHeader, DialogTitle, Scrollbar } from '../ui';
 
@@ -158,7 +159,6 @@ export const AccountModal: React.FC = () => {
         setSyncConflicts([]);
         showToast(result.message);
         if (direction === 'pull') {
-          const { useWorkspaceStore } = await import('../../store/workspaceStore');
           await useWorkspaceStore.getState().loadWorkspace();
         }
       }
