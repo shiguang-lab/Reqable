@@ -22,6 +22,12 @@ type Snapshot struct {
 	Usage         map[string]int  `json:"usage,omitempty"`
 }
 
+// QuotaMirror persists secondary copies of MCP quota state and the HMAC key (e.g. OS Keychain).
+type QuotaMirror struct {
+	Load func(name string) (string, bool)
+	Save func(name, value string) bool
+}
+
 // Manager is the single backend source of truth for subscription plans, features, and quotas.
 type Manager struct {
 	mu       sync.RWMutex
@@ -30,11 +36,26 @@ type Manager struct {
 	claims   *LicenseClaims
 	verified bool
 
-	mcpDay    string
-	mcpCount  int
-	mcpLoaded bool
-	dataDir   string
-	now       func() time.Time
+	mcpDay          string
+	mcpCount        int
+	mcpLastUnix     int64
+	mcpLoaded       bool
+	mcpSecret       []byte
+	mcpSecretLoaded bool
+	quotaMirror     *QuotaMirror
+	dataDir         string
+	now             func() time.Time
+}
+
+// SetQuotaMirror attaches an optional secondary store (such as OS Keychain) for MCP quota durability.
+func (m *Manager) SetQuotaMirror(mirror QuotaMirror) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cp := mirror
+	m.quotaMirror = &cp
+	m.mcpLoaded = false
+	m.mcpSecretLoaded = false
+	m.mcpSecret = nil
 }
 
 // NewManager initializes an entitlement Manager defaulting to FreePolicy.
@@ -127,11 +148,10 @@ func (m *Manager) CheckMCPCall(toolName string) error {
 	if limit == UnlimitedQuota {
 		return nil
 	}
-	today := m.now().UTC().Format("2006-01-02")
-	m.loadMCPQuotaLocked(today, limit)
-	if m.mcpDay != today {
-		m.mcpDay = today
-		m.mcpCount = 0
+	nowUnix, today := m.effectiveMCPClockLocked()
+	m.loadMCPQuotaLocked(today, nowUnix, limit)
+	if m.advanceMCPDayLocked(today, nowUnix) {
+		m.saveMCPQuotaLocked()
 	}
 	if m.mcpCount >= limit {
 		return &QuotaExceededError{
@@ -140,6 +160,9 @@ func (m *Manager) CheckMCPCall(toolName string) error {
 		}
 	}
 	m.mcpCount++
+	if nowUnix > m.mcpLastUnix {
+		m.mcpLastUnix = nowUnix
+	}
 	m.saveMCPQuotaLocked()
 	return nil
 }

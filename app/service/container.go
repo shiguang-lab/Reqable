@@ -1,8 +1,12 @@
 package service
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -161,6 +165,18 @@ func NewContainer(dataDir string) (*Container, error) {
 	deviceSvc := NewDeviceService(store, bus, prefsPtr, proxySrv, proxySvc)
 	authSvc := NewAuthService(store, bus, nil)
 	entMgr := entitlement.NewManager(store.DataDir())
+	if !isUnderTempDir(store.DataDir()) {
+		sum := sha256.Sum256([]byte(filepath.Clean(store.DataDir())))
+		prefix := "quota-" + hex.EncodeToString(sum[:6])
+		entMgr.SetQuotaMirror(entitlement.QuotaMirror{
+			Load: func(name string) (string, bool) {
+				return storage.LoadQuotaMirror(prefix + "-" + name)
+			},
+			Save: func(name, value string) bool {
+				return storage.SaveQuotaMirror(prefix+"-"+name, value)
+			},
+		})
+	}
 	entSvc := NewEntitlementService(entMgr, bus, rwEngine, proxySrv, workspaceSvc, authSvc)
 	localAPI.Entitlement = entMgr
 	localAPI.Settings = setSvc
@@ -605,4 +621,26 @@ func (c *Container) Shutdown() {
 	if c.BlobStore != nil {
 		_ = c.BlobStore.Close()
 	}
+}
+
+// isUnderTempDir reports whether dir lives inside os.TempDir(), resolving symlinks
+// (such as macOS /var -> /private/var) and checking path segment boundaries.
+func isUnderTempDir(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return false
+	}
+	resolve := func(p string) string {
+		clean := filepath.Clean(p)
+		if eval, err := filepath.EvalSymlinks(clean); err == nil {
+			return filepath.Clean(eval)
+		}
+		return clean
+	}
+	target := resolve(dir)
+	tmp := resolve(os.TempDir())
+	rel, err := filepath.Rel(tmp, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }

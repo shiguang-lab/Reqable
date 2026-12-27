@@ -3,11 +3,15 @@ package entitlement
 import (
 	"crypto"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -265,5 +269,152 @@ func TestMCPQuotaSurvivesRestart(t *testing.T) {
 	}
 	if err := restarted.CheckMCPCall("not_a_real_tool"); err == nil || !strings.Contains(err.Error(), "ERR_PLAN_REQUIRED:ultra:") {
 		t.Fatalf("unknown MCP tool must require ultra, got %v", err)
+	}
+}
+
+func TestMCPQuotaHardening(t *testing.T) {
+	// 1. Dual persistence mirror survives deleting .mcp_quota and protects HMAC with a random secret.
+	dir := t.TempDir()
+	mirrorData := map[string]string{}
+	mirror := QuotaMirror{
+		Load: func(name string) (string, bool) {
+			v, ok := mirrorData[name]
+			return v, ok
+		},
+		Save: func(name, value string) bool {
+			mirrorData[name] = value
+			return true
+		},
+	}
+
+	baseTime := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	m := NewManager(dir)
+	m.now = func() time.Time { return baseTime }
+	m.SetQuotaMirror(mirror)
+	for i := 0; i < 20; i++ {
+		if err := m.CheckMCPCall("capture_record_filter"); err != nil {
+			t.Fatalf("call %d: %v", i, err)
+		}
+	}
+	if _, ok := mirrorData["hmac_key"]; !ok {
+		t.Fatal("expected random hmac_key saved in mirror")
+	}
+
+	// Delete the local .mcp_quota file — mirror must preserve count=20 and heal the file.
+	if err := os.Remove(filepath.Join(dir, ".mcp_quota")); err != nil {
+		t.Fatalf("remove .mcp_quota: %v", err)
+	}
+	reloaded := NewManager(dir)
+	reloaded.now = func() time.Time { return baseTime }
+	reloaded.SetQuotaMirror(mirror)
+	if err := reloaded.CheckMCPCall("capture_record_filter"); err == nil {
+		t.Fatal("deleting .mcp_quota must not reset quota when mirror is present")
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".mcp_quota")); err != nil {
+		t.Fatalf("expected .mcp_quota to be healed from mirror, got %v", err)
+	}
+
+	// 2. Clock rollback by 1 day must not reset the quota.
+	rolledBack := NewManager(dir)
+	rolledBack.now = func() time.Time { return baseTime.Add(-24 * time.Hour) }
+	rolledBack.SetQuotaMirror(mirror)
+	if err := rolledBack.CheckMCPCall("capture_record_filter"); err == nil {
+		t.Fatal("rolling system clock back must not reset daily MCP quota")
+	}
+
+	// 3. Advancing to the next UTC day resets cleanly.
+	nextDay := NewManager(dir)
+	nextDay.now = func() time.Time { return baseTime.Add(24 * time.Hour) }
+	nextDay.SetQuotaMirror(mirror)
+	if err := nextDay.CheckMCPCall("capture_record_filter"); err != nil {
+		t.Fatalf("expected next UTC day to reset quota, got %v", err)
+	}
+
+	// 4. Forging v2 file with DeviceID() instead of random mirror secret must fail closed.
+	forged := formatMCPQuotaWithKey("2026-12-28", 0, baseTime.Add(24*time.Hour).Unix(), []byte(DeviceID()))
+	if err := os.WriteFile(filepath.Join(dir, ".mcp_quota"), []byte(forged), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tampered := NewManager(dir)
+	tampered.now = func() time.Time { return baseTime.Add(24 * time.Hour) }
+	tampered.SetQuotaMirror(mirror)
+	if err := tampered.CheckMCPCall("capture_record_filter"); err == nil {
+		t.Fatal("v2 quota forged with DeviceID() must be rejected when mirror secret is active")
+	}
+
+	// 5. Legacy v1 record migrates cleanly and ReconcileMCPQuota never lowers usage.
+	legDir := t.TempDir()
+	legRaw := "2026-12-27:7." + func() string {
+		mac := hmac.New(sha256.New, []byte(DeviceID()))
+		mac.Write([]byte("2026-12-27:7"))
+		return hex.EncodeToString(mac.Sum(nil))
+	}()
+	if err := os.WriteFile(filepath.Join(legDir, ".mcp_quota"), []byte(legRaw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	leg := NewManager(legDir)
+	leg.now = func() time.Time { return baseTime }
+	day, used, _ := leg.MCPQuotaSnapshot()
+	if day != "2026-12-27" || used != 7 {
+		t.Fatalf("expected legacy migration (2026-12-27, 7), got (%s, %d)", day, used)
+	}
+	leg.ReconcileMCPQuota("2026-12-27", 3)
+	if _, u, _ := leg.MCPQuotaSnapshot(); u != 7 {
+		t.Fatalf("reconcile must never lower usage, got %d", u)
+	}
+	leg.ReconcileMCPQuota("2026-12-27", 15)
+	if _, u, _ := leg.MCPQuotaSnapshot(); u != 15 {
+		t.Fatalf("reconcile must raise usage to server value 15, got %d", u)
+	}
+	migratedRaw, err := os.ReadFile(filepath.Join(legDir, ".mcp_quota"))
+	if err != nil || !strings.HasPrefix(string(migratedRaw), "v2:") {
+		t.Fatalf("expected legacy record upgraded to v2, got %q err=%v", string(migratedRaw), err)
+	}
+
+	// 6. Clearing Keychain hmac_key locks out the current day, then cleanly recovers the next UTC day.
+	rotDir := t.TempDir()
+	rotMirrorData := map[string]string{}
+	rotMirror := QuotaMirror{
+		Load: func(name string) (string, bool) {
+			v, ok := rotMirrorData[name]
+			return v, ok
+		},
+		Save: func(name, value string) bool {
+			rotMirrorData[name] = value
+			return true
+		},
+	}
+	rot := NewManager(rotDir)
+	rot.now = func() time.Time { return baseTime }
+	rot.SetQuotaMirror(rotMirror)
+	if err := rot.CheckMCPCall("capture_record_filter"); err != nil {
+		t.Fatalf("initial call before key reset failed: %v", err)
+	}
+	// Simulate user wiping the Keychain entry while .mcp_quota stays on disk.
+	delete(rotMirrorData, "hmac_key")
+	delete(rotMirrorData, "state")
+
+	afterWipe := NewManager(rotDir)
+	afterWipe.now = func() time.Time { return baseTime }
+	afterWipe.SetQuotaMirror(rotMirror)
+	if err := afterWipe.CheckMCPCall("capture_record_filter"); err == nil {
+		t.Fatal("expected current day locked when hmac_key was wiped")
+	}
+	// Next UTC day after restart must NOT stay permanently bricked.
+	nextDayAfterWipe := NewManager(rotDir)
+	nextDayAfterWipe.now = func() time.Time { return baseTime.Add(24 * time.Hour) }
+	nextDayAfterWipe.SetQuotaMirror(rotMirror)
+	if err := nextDayAfterWipe.CheckMCPCall("capture_record_filter"); err != nil {
+		t.Fatalf("expected clean recovery on next UTC day after key wipe, got %v", err)
+	}
+
+	// 7. Server-observed clock anchor (.entitlement_clock) prevents rolling back onto a previous day.
+	clkDir := t.TempDir()
+	clk := NewManager(clkDir)
+	clk.Verifier().ObserveServerTime(baseTime.Unix())
+	clk.now = func() time.Time { return baseTime.Add(-48 * time.Hour) }
+	clkDay, _, _ := clk.MCPQuotaSnapshot()
+	if clkDay != "2026-12-27" {
+		t.Fatalf("expected server time anchor to hold day at 2026-12-27, got %s", clkDay)
 	}
 }

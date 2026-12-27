@@ -299,6 +299,25 @@ func (v *Verifier) ObserveServerTime(serverUnix int64) {
 	_ = os.WriteFile(clockPath, []byte(v.formatSignedTimestamp(serverUnix)), 0o600)
 }
 
+// LastObservedUnix returns the highest trusted timestamp previously recorded (0 if unavailable).
+func (v *Verifier) LastObservedUnix() int64 {
+	if v == nil || v.dataDir == "" {
+		return 0
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	clockPath := filepath.Join(v.dataDir, ".entitlement_clock")
+	data, err := os.ReadFile(clockPath)
+	if err != nil {
+		return 0
+	}
+	lastUnix, ok := v.parseSignedTimestamp(string(data))
+	if !ok || lastUnix <= 0 {
+		return 0
+	}
+	return lastUnix
+}
+
 // checkAndAdvanceClock detects system clock rollback against an HMAC-protected timestamp file.
 func (v *Verifier) checkAndAdvanceClock(nowUnix int64) error {
 	if v.dataDir == "" {

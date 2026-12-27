@@ -470,9 +470,12 @@ func RecordCrash(dataDir, message, stack string) {
 	_ = os.WriteFile(filepath.Join(dataDir, "crash-pending.json"), payload, 0o600)
 }
 
-// StartupReport uploads a pending crash and a launch event, syncs server time, then checks for updates.
+// StartupReport uploads a pending crash and a launch event, syncs server time, reconciles MCP quota, then checks for updates.
 func (s *CloudService) StartupReport() {
 	s.syncServerClock()
+	if s.RemoteQuotaEnabled() {
+		s.reconcileRemoteMCPQuota()
+	}
 	s.flushPendingCrash()
 	if s.prefEnabled(true, func(p model.AppPrefs) *bool { return p.UploadUsageStats }) {
 		plan := s.planName()
@@ -523,16 +526,26 @@ func (s *CloudService) RemoteQuotaEnabled() bool {
 }
 
 // ConsumeRemoteMCPQuota checks the server-authoritative daily MCP quota (best-effort online; returns error only on 429).
+// It reports local usage so offline calls are folded into the server counter via max(serverUsed+1, clientUsed).
 func (s *CloudService) ConsumeRemoteMCPQuota() error {
 	if s.planName() == "ultra" {
 		return nil
 	}
+	localDay, localUsed, _ := "", 0, 0
+	if s.entitlement != nil {
+		localDay, localUsed, _ = s.entitlement.MCPQuotaSnapshot()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.origin+"/v1/mcp/consume", nil)
+	bodyBytes, _ := json.Marshal(map[string]any{
+		"day":        localDay,
+		"clientUsed": localUsed,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.origin+"/v1/mcp/consume", bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil
 	}
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Askable-Device-ID", entitlement.DeviceID())
 	if s.auth != nil {
 		if token := s.auth.AccessToken(); token != "" {
@@ -544,14 +557,65 @@ func (s *CloudService) ConsumeRemoteMCPQuota() error {
 		return nil
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusTooManyRequests {
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusTooManyRequests {
 		var payload struct {
-			Limit int `json:"limit"`
+			Day   string `json:"day"`
+			Used  int    `json:"used"`
+			Limit int    `json:"limit"`
 		}
 		_ = json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&payload)
-		return fmt.Errorf("ERR_QUOTA_EXCEEDED:mcp.daily:%d", payload.Limit)
+		if s.entitlement != nil && payload.Day != "" && payload.Used >= 0 {
+			s.entitlement.ReconcileMCPQuota(payload.Day, payload.Used)
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			return fmt.Errorf("ERR_QUOTA_EXCEEDED:mcp.daily:%d", payload.Limit)
+		}
 	}
 	return nil
+}
+
+// reconcileRemoteMCPQuota exchanges today's usage with askable-service via max(serverUsed, clientUsed)
+// without consuming an extra call. Best-effort only (safe when offline).
+func (s *CloudService) reconcileRemoteMCPQuota() {
+	if s.entitlement == nil || s.planName() == "ultra" {
+		return
+	}
+	localDay, localUsed, _ := s.entitlement.MCPQuotaSnapshot()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	bodyBytes, _ := json.Marshal(map[string]any{
+		"day":        localDay,
+		"clientUsed": localUsed,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.origin+"/v1/mcp/reconcile", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Askable-Device-ID", entitlement.DeviceID())
+	if s.auth != nil {
+		if token := s.auth.AccessToken(); token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+	}
+	resp, err := s.http.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	var payload struct {
+		Day  string `json:"day"`
+		Used int    `json:"used"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&payload); err != nil {
+		return
+	}
+	if payload.Day != "" && payload.Used >= 0 {
+		s.entitlement.ReconcileMCPQuota(payload.Day, payload.Used)
+	}
 }
 
 func (s *CloudService) flushPendingCrash() {
