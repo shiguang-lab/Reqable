@@ -574,7 +574,26 @@ export const SqlFormatTool: React.FC = () => {
 /* ============================ Markdown 预览 ============================ */
 
 function escapeHtml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeMarkdownHref(raw: string): string {
+  const unescaped = raw
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&')
+    .trim();
+  if (/^(https?:|mailto:|#|\/(?!\/))/i.test(unescaped)) {
+    return escapeHtml(unescaped);
+  }
+  return '#';
 }
 
 function renderMarkdownHtml(md: string): string {
@@ -588,7 +607,10 @@ function renderMarkdownHtml(md: string): string {
       .replace(/`([^`]+)`/g, '<code style="background:rgba(255,255,255,0.08);padding:1px 5px;border-radius:3px;font-family:var(--font-mono)">$1</code>')
       .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
       .replace(/\*([^*]+)\*/g, '<em>$1</em>')
-      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2" style="color:var(--accent);text-decoration:underline">$1</a>');
+      .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label, href) => {
+        const safe = safeMarkdownHref(String(href));
+        return `<a href="${safe}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);text-decoration:underline">${label}</a>`;
+      });
 
   for (const line of lines) {
     if (line.trim().startsWith('```')) {
@@ -643,7 +665,7 @@ export const MarkdownTool: React.FC = () => {
             a.href = url;
             a.download = 'markdown.html';
             a.click();
-            URL.revokeObjectURL(url);
+            window.setTimeout(() => URL.revokeObjectURL(url), 1000);
           }}
         >
           <Download size={12} />

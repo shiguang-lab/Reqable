@@ -16,6 +16,7 @@ import {
 } from '../../lib/rawHttp';
 import { buildCurlFromParts, parseCurl } from '../../lib/curl';
 import { ensureBuiltinHeaders } from '../../lib/restHeaders';
+import { encodeUtf8Base64 } from '../../lib/utf8Base64';
 import { api } from '../../services/api';
 import { CodeViewer } from './CodeViewer';
 import {
@@ -231,7 +232,7 @@ export const RawHttpView: React.FC<{ tab: RestTabState }> = ({ tab }) => {
         return Boolean(h && String(h.value || '').trim());
       };
       if (authType === 'basic' && authUser) {
-        upsert('Authorization', `Basic ${btoa(`${authUser}:${authPass || ''}`)}`);
+        upsert('Authorization', `Basic ${encodeUtf8Base64(`${authUser}:${authPass || ''}`)}`);
       } else if (authType === 'bearer' && authToken) {
         upsert('Authorization', `Bearer ${authToken}`);
       } else if (authType === 'apikey' && authKey && authApiKeyIn !== 'query') {
@@ -343,8 +344,7 @@ export const RawHttpView: React.FC<{ tab: RestTabState }> = ({ tab }) => {
       updateRestTab(tab.id, {
         loading: false,
         response: res,
-        method: parsed.method,
-        dirty: tab.dirty,
+        ...(parsed.method !== tab.method ? { method: parsed.method } : {}),
       });
 
       if (tab.autoSaveHistory !== false) {

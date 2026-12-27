@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { api } from '../services/api';
 import { resolveRestProxy } from '../lib/restProxy';
+import { encodeUtf8Base64 } from '../lib/utf8Base64';
 import { activeWorkspaceEnvVars } from '../lib/workspaceEnv';
 import type {
   AppPrefs,
@@ -634,7 +635,7 @@ interface AppState {
   setDisplayHost: (host: string) => Promise<void>;
   toggleSystemProxy: () => Promise<void>;
   toggleRecording: () => Promise<void>;
-  clearTraffic: () => Promise<void>;
+  clearTraffic: (targetTabId?: string) => Promise<void>;
   deleteRecords: (ids: string[]) => Promise<void>;
   clearDomain: (hostOrPath: string) => Promise<void>;
   clearOthersByDomain: (hostOrPath: string) => Promise<void>;
@@ -1315,22 +1316,26 @@ export const useAppStore = create<AppState>((set, get) => ({
   toast: null,
 
   init: async () => {
+    const win = window as unknown as { __askableAppInitStarted?: boolean; __askableMcpInterval?: number };
+    const shouldBindListeners = !win.__askableAppInitStarted;
+    win.__askableAppInitStarted = true;
+
     const fallbackIC = get().interceptionConfig;
-    const [prefs, proxyStatus, rewriteConfig, interceptionConfig, pendingBreakpoints, authState, entitlementSnapshot] = await Promise.all([
-      api.getPrefs(),
-      api.getProxyStatus(),
-      api.getRewriteConfig(),
+    const [prefsRes, proxyRes, rewriteRes, interceptionConfig, pendingBreakpoints, authState, entitlementSnapshot] = await Promise.all([
+      api.getPrefs().catch(() => get().prefs),
+      api.getProxyStatus().catch(() => get().proxyStatus),
+      api.getRewriteConfig().catch(() => get().rewriteConfig),
       api.getInterceptionConfig().catch(() => fallbackIC),
       api.listPendingBreakpoints().catch(() => []),
       api.getAuthState().catch(() => ({ authenticated: false, signingIn: false })),
       api.getEntitlementSnapshot().catch(() => get().entitlementSnapshot),
     ]);
-    applyThemeTokens(prefs);
+    applyThemeTokens(prefsRes);
     set({
       initialized: true,
-      prefs,
-      proxyStatus,
-      rewriteConfig,
+      prefs: prefsRes,
+      proxyStatus: proxyRes,
+      rewriteConfig: rewriteRes,
       authState,
       entitlementSnapshot,
       interceptionConfig: ensureSSLProxyProfiles(
@@ -1340,7 +1345,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
     noteTrialExpiry(entitlementSnapshot, (msg) => get().showToast(msg));
     await get().refreshTraffic();
-    if (prefs.autoStartProxy && !proxyStatus.running) {
+    if (prefsRes.autoStartProxy && !proxyRes.running) {
       try {
         const started = await api.startProxy();
         if (started) set({ proxyStatus: started });
@@ -1348,6 +1353,13 @@ export const useAppStore = create<AppState>((set, get) => ({
         // ignore auto-start errors
       }
     }
+
+    if (!shouldBindListeners) {
+      return;
+    }
+    void import('../components/devtools/UpgradeModal')
+      .then((m) => m.preloadBillingPlans())
+      .catch(() => {});
 
     const scheduleTrafficRefresh = () => {
       if (trafficRefreshInFlight) {
@@ -1486,7 +1498,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       }).catch(() => undefined);
     };
     refreshMcpClients();
-    window.setInterval(refreshMcpClients, 4000);
+    if (win.__askableMcpInterval) {
+      window.clearInterval(win.__askableMcpInterval);
+    }
+    win.__askableMcpInterval = window.setInterval(refreshMcpClients, 4000);
     api.onEvent('session:created', () => {
       void get().refreshTraffic();
       void import('./workspaceStore').then(({ useWorkspaceStore }) => {
@@ -2532,7 +2547,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       };
 
       if (authType === 'basic' && authUser) {
-        upsertHeader('Authorization', `Basic ${btoa(`${authUser}:${authPass || ''}`)}`, true);
+        upsertHeader('Authorization', `Basic ${encodeUtf8Base64(`${authUser}:${authPass || ''}`)}`, true);
       } else if (authType === 'bearer' && authToken) {
         upsertHeader('Authorization', `Bearer ${authToken}`, true);
       } else if (authType === 'apikey' && authKey) {
@@ -2682,7 +2697,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         digestOpaque: authType === 'digest' ? digestOpaque : '',
       });
       stopSse();
-      get().updateRestTab(id, { loading: false, response: res, dirty: tab.dirty });
+      get().updateRestTab(id, { loading: false, response: res });
 
       if (tab.autoSaveHistory !== false) {
         try {
@@ -2727,7 +2742,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       stopSse();
       get().updateRestTab(id, {
         loading: false,
-        dirty: tab.dirty,
         response: {
           statusCode: 0,
           statusText: 'Error',
@@ -2793,21 +2807,22 @@ export const useAppStore = create<AppState>((set, get) => ({
     get().showToast(res ? '继续录制抓包流量' : '已暂停录制');
   },
 
-  clearTraffic: async () => {
+  clearTraffic: async (targetTabId) => {
     const clearSidebarSelections = (fq: FilterQuery): FilterQuery => ({
       ...fq,
       selectedDevices: [],
       selectedApps: [],
       selectedDomains: [],
     });
-    const active = get().tabs.find((t) => t.id === get().activeTabId);
-    if (active?.kind === 'session') {
-      get().updateSessionTab(active.id, { items: [], details: {} });
+    const resolvedId = targetTabId || get().activeTabId;
+    const target = get().tabs.find((t) => t.id === resolvedId);
+    if (target?.kind === 'session') {
+      get().updateSessionTab(target.id, { items: [], details: {} });
       set((s) => ({
-        selectedId: null,
-        selectedIds: [],
-        selectedDetail: null,
-        filterQuery: clearSidebarSelections(s.filterQuery),
+        selectedId: s.activeTabId === target.id ? null : s.selectedId,
+        selectedIds: s.activeTabId === target.id ? [] : s.selectedIds,
+        selectedDetail: s.activeTabId === target.id ? null : s.selectedDetail,
+        filterQuery: s.activeTabId === target.id ? clearSidebarSelections(s.filterQuery) : s.filterQuery,
       }));
       get().showToast('已清空会话');
       return;
@@ -2817,10 +2832,10 @@ export const useAppStore = create<AppState>((set, get) => ({
     workbenchVersion = 0;
     lastTrafficQueryKey = '';
     set((s) => ({
-      selectedId: null,
-      selectedIds: [],
-      selectedDetail: null,
-      filterQuery: clearSidebarSelections(s.filterQuery),
+      selectedId: s.activeTabId === resolvedId ? null : s.selectedId,
+      selectedIds: s.activeTabId === resolvedId ? [] : s.selectedIds,
+      selectedDetail: s.activeTabId === resolvedId ? null : s.selectedDetail,
+      filterQuery: s.activeTabId === resolvedId ? clearSidebarSelections(s.filterQuery) : s.filterQuery,
     }));
     await get().refreshTraffic();
   },

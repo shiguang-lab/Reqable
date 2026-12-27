@@ -167,9 +167,10 @@ export const AccountModal: React.FC = () => {
     } catch (err: any) {
       const message = String(err?.message ?? err);
       if (message.includes('ERR_PLAN_REQUIRED')) {
+        setOpen(false);
         openUpgradePrompt({ reason: 'plan_required', requiredPlan: 'pro', key: 'cloud.sync', rawMessage: message });
       }
-      showToast(message.includes('ERR_PLAN_REQUIRED') ? '云同步需要 Pro 或 Ultra' : message);
+      showToast(message.includes('ERR_PLAN_REQUIRED') ? '云同步需要 Pro 或 Ultra' : message, { variant: 'error' });
     } finally {
       setSyncBusy(false);
     }
@@ -316,7 +317,7 @@ export const AccountModal: React.FC = () => {
                         {planBadge}
                       </Box>
                     )}
-                    {entitlementSnapshot.source === 'trial' && (
+                    {entitlementSnapshot.source === 'trial' && !String(planBadge || '').includes('试用') && (
                       <Box
                         component="span"
                         sx={{
@@ -722,7 +723,7 @@ export const AccountModal: React.FC = () => {
                   <Box sx={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
                     <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                       <Box sx={{ fontSize: '12.5px', color: 'var(--text-secondary)' }}>
-                        我的设备（{devices.length > 0 ? devices.length : 1} / {entitlementSnapshot.quotas?.['devices.max'] ?? 1}）
+                        我的设备（{loadingDevices ? '…' : devices.length > 0 ? devices.length : 1} / {entitlementSnapshot.quotas?.['devices.max'] ?? 1}）
                       </Box>
                       {loadingDevices && <Loader2 size={13} className="animate-spin" style={{ color: 'var(--text-secondary)' }} />}
                     </Box>
@@ -761,6 +762,7 @@ export const AccountModal: React.FC = () => {
                             <ButtonBase
                               type="button"
                               onClick={async () => {
+                                if (!window.confirm(`确定移除设备「${dev.deviceName || dev.platform || dev.deviceId}」吗？`)) return;
                                 try {
                                   await api.removeBillingDevice(dev.deviceId);
                                   setDevices((prev) => prev.filter((x) => x.deviceId !== dev.deviceId));
@@ -882,7 +884,7 @@ export const AccountModal: React.FC = () => {
                   htmlFor="askable-login-email"
                   sx={{ display: 'block', fontSize: '13px', fontWeight: 500, color: 'var(--text-secondary)', mb: '6px' }}
                 >
-                  邮箱
+                  邮箱或用户名
                 </Box>
                 <Box
                   component="input"

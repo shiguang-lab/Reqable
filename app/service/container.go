@@ -481,8 +481,12 @@ func (c *Container) flushCaptureSave() {
 
 	dirty := c.Capture.ExportDirtySince(c.lastPersistedVer)
 	if dirty.TotalCount == 0 {
+		var walErr error
 		if c.LiveWAL != nil {
-			_ = c.LiveWAL.Reset()
+			walErr = c.LiveWAL.Reset()
+		}
+		if walErr != nil {
+			return
 		}
 		_ = c.Store.RemoveLegacyCapturedTraffic()
 		c.Capture.AckPersistedVersion(dirty.Version)
@@ -500,24 +504,34 @@ func (c *Container) flushCaptureSave() {
 		return
 	}
 
+	var walErr error
 	if c.LiveWAL != nil {
 		if dirty.FullReset {
-			_ = c.LiveWAL.Compact(dirty.Upserts, dirty.AppIcons)
-			_ = c.Store.RemoveLegacyCapturedTraffic()
+			if err := c.LiveWAL.Compact(dirty.Upserts, dirty.AppIcons); err != nil {
+				walErr = err
+			} else {
+				_ = c.Store.RemoveLegacyCapturedTraffic()
+			}
 		} else {
 			if len(dirty.DeletedIDs) > 0 {
-				_ = c.LiveWAL.AppendDeletes(dirty.DeletedIDs)
+				if err := c.LiveWAL.AppendDeletes(dirty.DeletedIDs); err != nil {
+					walErr = err
+				}
 			}
-			if len(dirty.Upserts) > 0 {
-				_ = c.LiveWAL.AppendUpserts(dirty.Upserts, dirty.AppIcons)
+			if walErr == nil && len(dirty.Upserts) > 0 {
+				if err := c.LiveWAL.AppendUpserts(dirty.Upserts, dirty.AppIcons); err != nil {
+					walErr = err
+				}
 			}
-			if c.LiveWAL.ShouldCompact(dirty.TotalCount) {
-				_ = c.LiveWAL.Compact(c.Capture.ExportSnapshot(), nil)
+			if walErr == nil && c.LiveWAL.ShouldCompact(dirty.TotalCount) {
+				if err := c.LiveWAL.Compact(c.Capture.ExportSnapshot(), nil); err != nil {
+					walErr = err
+				}
 			}
 		}
 	}
 
-	if dirty.FullReset {
+	if dirty.FullReset && walErr == nil {
 		c.closeActiveDebugLocked()
 		c.saveMu.Lock()
 		c.activeDebugSessionID = ""
@@ -527,8 +541,15 @@ func (c *Container) flushCaptureSave() {
 	}
 
 	c.syncDebugHistoryDirtyLocked(dirty)
-	c.Capture.AckPersistedVersion(dirty.Version)
-	c.lastPersistedVer = dirty.Version
+	if walErr == nil {
+		c.Capture.AckPersistedVersion(dirty.Version)
+		c.lastPersistedVer = dirty.Version
+	} else {
+		// Retry persistence on the next flush rather than dropping dirty state.
+		c.saveMu.Lock()
+		c.savePending = true
+		c.saveMu.Unlock()
+	}
 }
 
 // reapplyEntitlements synchronizes engine runtime limits and notifies the UI after auth/plan changes.
@@ -553,6 +574,9 @@ func (c *Container) reapplyEntitlements() {
 
 // Shutdown cleanly stops the proxy, flushes persisted traffic, restores OS proxy settings, and stops the event bus.
 func (c *Container) Shutdown() {
+	if c.ProxyService != nil {
+		c.ProxyService.Shutdown()
+	}
 	c.flushCaptureSave()
 	c.flushMu.Lock()
 	c.closeActiveDebugLocked()
@@ -563,14 +587,14 @@ func (c *Container) Shutdown() {
 	if c.WorkspaceService != nil {
 		c.WorkspaceService.CloseCache()
 	}
-	if c.ProxyService != nil {
-		c.ProxyService.Shutdown()
-	}
 	if c.ReportService != nil {
 		c.ReportService.Stop()
 	}
 	if c.DeviceService != nil {
 		c.DeviceService.Stop()
+	}
+	if c.CloudService != nil {
+		c.CloudService.stopUpdateLoop()
 	}
 	if c.AuthService != nil {
 		c.AuthService.StopAutoRefresh()

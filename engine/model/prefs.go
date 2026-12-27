@@ -53,7 +53,7 @@ type AppPrefs struct {
 	UpdateChannel       string               `json:"updateChannel,omitempty"`
 	APIServiceEnabled   *bool                `json:"apiServiceEnabled,omitempty"`
 	DataMasking         *bool                `json:"dataMasking,omitempty"`
-	LocalhostOnly       bool                 `json:"localhostOnly,omitempty"`
+	LocalhostOnly       bool                 `json:"localhostOnly"`
 	UploadCrashLog      *bool                `json:"uploadCrashLog,omitempty"`
 	UploadUsageStats    *bool                `json:"uploadUsageStats,omitempty"`
 }
@@ -91,5 +91,6 @@ func DefaultPrefs() AppPrefs {
 		AccentColor:         "#EAB242",
 		SplitDirection:      "horizontal",
 		WorkbenchVisible:    true,
+		LocalhostOnly:       true,
 	}
 }

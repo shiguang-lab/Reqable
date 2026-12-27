@@ -50,6 +50,7 @@ type BlobStore struct {
 	file        *os.File
 	readOnly    bool
 	writeOffset int64
+	generation  uint64
 	lruMaxBytes int64
 	lruBytes    int64
 	lruList     *list.List
@@ -71,15 +72,18 @@ func OpenBlobStore(path string, truncate bool) (*BlobStore, error) {
 	if truncate {
 		flags |= os.O_TRUNC
 	}
-	f, err := os.OpenFile(path, flags, 0o644)
+	f, err := os.OpenFile(path, flags, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	var writeOffset int64
 	if !truncate {
-		if info, statErr := f.Stat(); statErr == nil {
-			writeOffset = info.Size()
+		info, statErr := f.Stat()
+		if statErr != nil {
+			_ = f.Close()
+			return nil, statErr
 		}
+		writeOffset = info.Size()
 	}
 	return &BlobStore{
 		path:        path,
@@ -201,6 +205,7 @@ func (b *BlobStore) Get(offset, length int64) (model.ColdPayload, bool) {
 		return p, true
 	}
 	f := b.file
+	gen := b.generation
 	if f == nil {
 		b.mu.Unlock()
 		return model.ColdPayload{}, false
@@ -218,7 +223,7 @@ func (b *BlobStore) Get(offset, length int64) (model.ColdPayload, bool) {
 	}
 
 	b.mu.Lock()
-	if b.file != nil && offset < b.writeOffset {
+	if b.file != nil && b.generation == gen && offset < b.writeOffset {
 		b.putLRULocked(offset, cloneColdPayload(p))
 	}
 	b.mu.Unlock()
@@ -232,6 +237,7 @@ func (b *BlobStore) Reset() error {
 	if b.readOnly {
 		return errors.New("blob store is read-only")
 	}
+	b.generation++
 	b.lruList.Init()
 	b.lruMap = make(map[int64]*list.Element)
 	b.lruBytes = 0

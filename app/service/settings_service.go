@@ -71,17 +71,38 @@ func (s *SettingsService) checkDataMaskingLocked(next model.AppPrefs) error {
 	return s.entitlement.RequireFeature(entitlement.FeatureDataMasking)
 }
 
+var sharedPrefsMu sync.RWMutex
+
+func readPrefsSnapshot(p *model.AppPrefs) model.AppPrefs {
+	if p == nil {
+		return model.AppPrefs{}
+	}
+	sharedPrefsMu.RLock()
+	snap := *p
+	sharedPrefsMu.RUnlock()
+	return snap
+}
+
+func mutatePrefs(p *model.AppPrefs, fn func(*model.AppPrefs)) model.AppPrefs {
+	if p == nil {
+		return model.AppPrefs{}
+	}
+	sharedPrefsMu.Lock()
+	fn(p)
+	snap := *p
+	sharedPrefsMu.Unlock()
+	return snap
+}
+
 // GetPrefs returns the current preferences.
 func (s *SettingsService) GetPrefs() model.AppPrefs {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return *s.prefs
+	return readPrefsSnapshot(s.prefs)
 }
 
 // UpdatePrefs persists UI theme, accent color, layout direction, and proxy preferences.
 func (s *SettingsService) UpdatePrefs(next model.AppPrefs) (model.AppPrefs, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	sharedPrefsMu.Lock()
 	if next.ProxyPort <= 0 {
 		next.ProxyPort = s.prefs.ProxyPort
 	}
@@ -98,43 +119,46 @@ func (s *SettingsService) UpdatePrefs(next model.AppPrefs) (model.AppPrefs, erro
 		next.SplitDirection = s.prefs.SplitDirection
 	}
 	if err := s.checkDataMaskingLocked(next); err != nil {
-		return *s.prefs, err
+		saved := *s.prefs
+		sharedPrefsMu.Unlock()
+		s.mu.Unlock()
+		return saved, err
 	}
 	*s.prefs = next
-	err := s.store.SavePrefs(*s.prefs)
-	s.bus.Emit("prefs:updated", *s.prefs)
-	onChange := s.onChange
 	saved := *s.prefs
+	err := s.store.SavePrefs(saved)
+	onChange := s.onChange
+	sharedPrefsMu.Unlock()
 	s.mu.Unlock()
+
+	s.bus.Emit("prefs:updated", saved)
 	if onChange != nil {
 		onChange()
 	}
-	s.mu.Lock()
 	return saved, err
 }
 
 // ResetPrefs restores all application preferences to their defaults.
 func (s *SettingsService) ResetPrefs() (model.AppPrefs, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	sharedPrefsMu.Lock()
 	*s.prefs = model.DefaultPrefs()
-	err := s.store.SavePrefs(*s.prefs)
-	s.bus.Emit("prefs:updated", *s.prefs)
-	onChange := s.onChange
 	saved := *s.prefs
+	err := s.store.SavePrefs(saved)
+	onChange := s.onChange
+	sharedPrefsMu.Unlock()
 	s.mu.Unlock()
+
+	s.bus.Emit("prefs:updated", saved)
 	if onChange != nil {
 		onChange()
 	}
-	s.mu.Lock()
 	return saved, err
 }
 
 // GetLocalDeviceName returns the configured device name or a platform-qualified default (e.g. mac@yanxlg).
 func (s *SettingsService) GetLocalDeviceName() string {
-	s.mu.Lock()
-	name := strings.TrimSpace(s.prefs.DeviceName)
-	s.mu.Unlock()
+	name := strings.TrimSpace(readPrefsSnapshot(s.prefs).DeviceName)
 	if name != "" {
 		return name
 	}
@@ -356,7 +380,9 @@ func (s *RestService) SendHTTP(input RestHTTPInput) RestHTTPOutput {
 		if proxyMode == "debug" || proxyMode == "system" {
 			warning = "HTTP/3 不支持代理，已直连目标服务器"
 		}
-		transport = &http3.Transport{TLSClientConfig: tlsCfg.Clone()}
+		h3tr := &http3.Transport{TLSClientConfig: tlsCfg.Clone()}
+		defer func() { _ = h3tr.Close() }()
+		transport = h3tr
 	case strings.EqualFold(proto, "HTTP/1.1"):
 		tlsCfg.NextProtos = []string{"http/1.1"}
 		tr := &http.Transport{
@@ -364,6 +390,7 @@ func (s *RestService) SendHTTP(input RestHTTPInput) RestHTTPOutput {
 			TLSClientConfig:   tlsCfg,
 		}
 		applyProxy(tr, input, s)
+		defer tr.CloseIdleConnections()
 		transport = tr
 	case strings.EqualFold(proto, "HTTP/2") || strings.EqualFold(proto, "HTTP2"):
 		tlsCfg.NextProtos = []string{"h2", "http/1.1"}
@@ -372,6 +399,7 @@ func (s *RestService) SendHTTP(input RestHTTPInput) RestHTTPOutput {
 			TLSClientConfig:   tlsCfg,
 		}
 		applyProxy(tr, input, s)
+		defer tr.CloseIdleConnections()
 		transport = tr
 	default: // 自动 — negotiate H2 when available
 		tr := &http.Transport{
@@ -379,6 +407,7 @@ func (s *RestService) SendHTTP(input RestHTTPInput) RestHTTPOutput {
 			TLSClientConfig:   tlsCfg,
 		}
 		applyProxy(tr, input, s)
+		defer tr.CloseIdleConnections()
 		transport = tr
 	}
 
@@ -583,7 +612,7 @@ func (s *RestService) SendHTTP(input RestHTTPInput) RestHTTPOutput {
 	if eventStream {
 		rawBody, err = s.readSSE(streamID, resp.Body)
 	} else {
-		rawBody, err = io.ReadAll(resp.Body)
+		rawBody, err = io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	}
 	receiveEnd := time.Now()
 	traceMu.Lock()

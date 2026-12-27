@@ -4,28 +4,37 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 )
 
 var (
-	regexCache      sync.Map
-	regexCacheCount atomic.Int64
+	regexCacheMu    sync.RWMutex
+	regexCache      = make(map[string]*regexp.Regexp)
+	regexCacheOrder []string
 )
 
 func compileRegexCached(expr string) (*regexp.Regexp, error) {
-	if v, ok := regexCache.Load(expr); ok {
-		return v.(*regexp.Regexp), nil
+	regexCacheMu.RLock()
+	re, ok := regexCache[expr]
+	regexCacheMu.RUnlock()
+	if ok {
+		return re, nil
 	}
 	re, err := regexp.Compile(expr)
 	if err != nil {
 		return nil, err
 	}
-	if regexCacheCount.Load() > 2048 {
-		regexCache = sync.Map{}
-		regexCacheCount.Store(0)
+	regexCacheMu.Lock()
+	if existing, exists := regexCache[expr]; exists {
+		regexCacheMu.Unlock()
+		return existing, nil
 	}
-	regexCache.Store(expr, re)
-	regexCacheCount.Add(1)
+	if len(regexCache) >= 2048 {
+		regexCache = make(map[string]*regexp.Regexp)
+		regexCacheOrder = regexCacheOrder[:0]
+	}
+	regexCache[expr] = re
+	regexCacheOrder = append(regexCacheOrder, expr)
+	regexCacheMu.Unlock()
 	return re, nil
 }
 

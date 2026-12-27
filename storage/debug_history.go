@@ -3,6 +3,7 @@ package storage
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -32,7 +33,7 @@ func (s *Store) loadDebugHistoryIndexLocked() ([]model.DebugSessionMeta, error) 
 	}
 	var list []model.DebugSessionMeta
 	if err := json.Unmarshal(data, &list); err != nil {
-		return []model.DebugSessionMeta{}, nil
+		return nil, fmt.Errorf("corrupt debug history index: %w", err)
 	}
 	return list, nil
 }
@@ -49,12 +50,7 @@ func (s *Store) saveDebugHistoryIndexLocked(list []model.DebugSessionMeta) error
 	if err != nil {
 		return err
 	}
-	path := s.debugHistoryIndexPath()
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return s.writeFileAtomic(s.debugHistoryIndexPath(), data, 0o600)
 }
 
 // DebugSessionPaths returns the incremental WAL and blob file paths for session id.
@@ -129,13 +125,16 @@ func (s *Store) SaveDebugSessionIndexed(meta model.DebugSessionMeta, records []*
 	meta.RecordCount = len(records)
 
 	metaPath, blobPath := s.DebugSessionPaths(id)
-	bs, err := OpenBlobStore(blobPath, true)
+	tmpBlobPath := blobPath + ".tmp"
+	bs, err := OpenBlobStore(tmpBlobPath, true)
 	if err != nil {
 		return err
 	}
-	wal, err := OpenCaptureWAL(metaPath)
+	tmpMetaPath := metaPath + ".tmp"
+	wal, err := OpenCaptureWAL(tmpMetaPath)
 	if err != nil {
 		_ = bs.Close()
+		_ = os.Remove(tmpBlobPath)
 		return err
 	}
 
@@ -198,11 +197,39 @@ func (s *Store) SaveDebugSessionIndexed(meta model.DebugSessionMeta, records []*
 	_ = wal.Close()
 	_ = bs.Close()
 	if err != nil {
+		_ = os.Remove(tmpBlobPath)
+		_ = os.Remove(tmpMetaPath)
 		return err
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	bakBlobPath := blobPath + ".bak"
+	hadPrevBlob := false
+	if _, statErr := os.Stat(blobPath); statErr == nil {
+		if err := os.Rename(blobPath, bakBlobPath); err == nil {
+			hadPrevBlob = true
+		}
+	}
+	if err := os.Rename(tmpBlobPath, blobPath); err != nil {
+		if hadPrevBlob {
+			_ = os.Rename(bakBlobPath, blobPath)
+		}
+		_ = os.Remove(tmpBlobPath)
+		_ = os.Remove(tmpMetaPath)
+		return err
+	}
+	if err := os.Rename(tmpMetaPath, metaPath); err != nil {
+		_ = os.Remove(blobPath)
+		if hadPrevBlob {
+			_ = os.Rename(bakBlobPath, blobPath)
+		}
+		_ = os.Remove(tmpMetaPath)
+		return err
+	}
+	if hadPrevBlob {
+		_ = os.Remove(bakBlobPath)
+	}
 	return s.upsertDebugSessionMetaLocked(meta)
 }
 

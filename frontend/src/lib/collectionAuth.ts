@@ -1,4 +1,5 @@
 import type { HeaderEntry } from '../types/models';
+import { encodeUtf8Base64 } from './utf8Base64';
 
 type AuthSource = {
   authType?: string;
@@ -43,7 +44,7 @@ export function applyCollectionAuth(
     if (i >= 0) next[i] = { ...next[i], key, value };
     else next.push({ key, value });
   };
-  if (authType === 'basic' && authUser) upsert('Authorization', `Basic ${btoa(`${authUser}:${authPass}`)}`);
+  if (authType === 'basic' && authUser) upsert('Authorization', `Basic ${encodeUtf8Base64(`${authUser}:${authPass}`)}`);
   else if (authType === 'bearer' && authToken) upsert('Authorization', `Bearer ${authToken}`);
   else if (authType === 'apikey' && authKey && authApiKeyIn !== 'query') upsert(authKey, authValue);
   return next;

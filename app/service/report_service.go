@@ -65,7 +65,7 @@ func (s *ReportService) Start(port int) (ReportServerStatus, error) {
 		}
 	}
 	if s.server != nil {
-		return s.Status(), nil
+		return ReportServerStatus{Running: true, Addr: s.addr}, nil
 	}
 	addr := "127.0.0.1:0"
 	if port > 0 {

@@ -25,7 +25,15 @@ if [[ "$GOOS_NAME" == "windows" ]]; then
   ZIP="$OUT/Askable-${VERSION}-windows-${ARCH}.zip"
   rm -f "$ZIP"
   (cd "$OUT" && zip -q "$(basename "$ZIP")" Askable.exe)
-  (cd "$OUT" && sha256sum "$(basename "$ZIP")" >> checksums.txt)
+  (
+    cd "$OUT"
+    name="$(basename "$ZIP")"
+    if [[ -f checksums.txt ]]; then
+      awk -v n="$name" 'substr($0, 67) != n' checksums.txt > checksums.txt.tmp || true
+      mv checksums.txt.tmp checksums.txt
+    fi
+    sha256sum "$name" >> checksums.txt
+  )
   echo "$ZIP"
   exit 0
 fi
@@ -36,6 +44,11 @@ rm -f "$TAR"
 tar -C "$OUT" -czf "$TAR" askable
 (
   cd "$OUT"
-  sha256sum "$(basename "$TAR")" >> checksums.txt
+  name="$(basename "$TAR")"
+  if [[ -f checksums.txt ]]; then
+    awk -v n="$name" 'substr($0, 67) != n' checksums.txt > checksums.txt.tmp || true
+    mv checksums.txt.tmp checksums.txt
+  fi
+  sha256sum "$name" >> checksums.txt
 )
 echo "$TAR"

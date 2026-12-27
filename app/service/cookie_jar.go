@@ -1,6 +1,7 @@
 package service
 
 import (
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/askable/askable/storage"
+	"golang.org/x/net/publicsuffix"
 )
 
 // persistentCookieJar is a CookieJar that snapshots to storage.Store.
@@ -87,6 +89,9 @@ func (j *persistentCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 			hostOnly = true
 		} else {
 			domain = strings.TrimPrefix(domain, ".")
+			if !cookieDomainAllowedForHost(host, domain) {
+				continue
+			}
 		}
 		path := raw.Path
 		if path == "" {
@@ -142,6 +147,29 @@ func removeCookie(items []storage.StoredCookie, name, domain, path string) []sto
 		out = append(out, c)
 	}
 	return out
+}
+
+func cookieDomainAllowedForHost(host, domain string) bool {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	domain = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if host == "" || domain == "" {
+		return false
+	}
+	if host == domain {
+		return true
+	}
+	// IP literals may only set host-matching cookies.
+	if net.ParseIP(host) != nil || net.ParseIP(domain) != nil {
+		return false
+	}
+	// Reject bare TLDs and public suffixes (e.g. "com", "co.uk", "ne.jp").
+	if !strings.Contains(domain, ".") {
+		return false
+	}
+	if etld, err := publicsuffix.EffectiveTLDPlusOne(domain); err != nil || etld == "" {
+		return false
+	}
+	return strings.HasSuffix(host, "."+domain)
 }
 
 func cookieDomainMatch(host, domain string, hostOnly bool) bool {

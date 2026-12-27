@@ -22,19 +22,26 @@ type UpdateStatus struct {
 	Latest     string `json:"latest,omitempty"`
 	Notes      string `json:"notes,omitempty"`
 	Download   string `json:"download,omitempty"`
-	SHA256     string `json:"sha256,omitempty"`
-	Percent    int    `json:"percent"`
+	SHA256       string `json:"sha256,omitempty"`
+	Signature    string `json:"signature,omitempty"`
+	SignatureKid string `json:"signatureKid,omitempty"`
+	Platform     string `json:"platform,omitempty"`
+	Arch         string `json:"arch,omitempty"`
+	Percent      int    `json:"percent"`
 	Message    string `json:"message"`
 	CanInstall bool   `json:"canInstall"`
 	Prompt     bool   `json:"prompt"`
 }
 
 type updateRuntime struct {
-	mu          sync.Mutex
-	status      UpdateStatus
-	dismissed   string
-	downloading bool
-	installing  bool
+	mu           sync.Mutex
+	status       UpdateStatus
+	dismissed    string
+	downloading  bool
+	installing   bool
+	canInstall   bool
+	canInstallOK bool
+	stopCh       chan struct{}
 }
 
 func (s *CloudService) updateDir() string {
@@ -80,14 +87,30 @@ func (s *CloudService) ensureUpdateRuntime() {
 	}
 }
 
+func (s *CloudService) cachedCanInstall() bool {
+	s.ensureUpdateRuntime()
+	s.updates.mu.Lock()
+	if s.updates.canInstallOK {
+		v := s.updates.canInstall
+		s.updates.mu.Unlock()
+		return v
+	}
+	s.updates.mu.Unlock()
+	_, _, err := currentInstallTarget()
+	v := err == nil
+	s.updates.mu.Lock()
+	s.updates.canInstall = v
+	s.updates.canInstallOK = true
+	s.updates.mu.Unlock()
+	return v
+}
+
 func (s *CloudService) setUpdateStatus(status UpdateStatus) {
 	s.ensureUpdateRuntime()
 	if status.Current == "" {
 		status.Current = version.Version
 	}
-	if _, _, err := currentInstallTarget(); err == nil {
-		status.CanInstall = true
-	}
+	status.CanInstall = s.cachedCanInstall()
 	s.updates.mu.Lock()
 	s.updates.status = status
 	s.updates.mu.Unlock()
@@ -97,14 +120,46 @@ func (s *CloudService) setUpdateStatus(status UpdateStatus) {
 }
 
 func (s *CloudService) startUpdateLoop() {
+	s.ensureUpdateRuntime()
+	s.updates.mu.Lock()
+	if s.updates.stopCh != nil {
+		s.updates.mu.Unlock()
+		return
+	}
+	stop := make(chan struct{})
+	s.updates.stopCh = stop
+	s.updates.mu.Unlock()
 	go func() {
+		select {
+		case <-stop:
+			return
+		default:
+		}
 		s.autoCheckUpdate()
 		ticker := time.NewTicker(updateCheckInterval)
 		defer ticker.Stop()
-		for range ticker.C {
-			s.autoCheckUpdate()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				s.autoCheckUpdate()
+			}
 		}
 	}()
+}
+
+func (s *CloudService) stopUpdateLoop() {
+	if s.updates == nil {
+		return
+	}
+	s.updates.mu.Lock()
+	stop := s.updates.stopCh
+	s.updates.stopCh = nil
+	s.updates.mu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
 }
 
 func (s *CloudService) autoCheckUpdate() {
@@ -141,14 +196,18 @@ func (s *CloudService) applyCheckResult(info UpdateInfo, manual bool) {
 		Current:  info.Current,
 		Latest:   info.Latest,
 		Notes:    info.Notes,
-		Download: info.Download,
-		SHA256:   info.SHA256,
-		Message:  info.Message,
+		Download:     info.Download,
+		SHA256:       info.SHA256,
+		Signature:    info.Signature,
+		SignatureKid: info.SignatureKid,
+		Platform:     info.Platform,
+		Arch:         info.Arch,
+		Message:      info.Message,
 	}
 	switch {
 	case info.UpdateAvailable && info.Latest != "":
 		status.Phase = "available"
-	case strings.Contains(info.Message, "无法连接") || strings.Contains(info.Message, "返回异常") || strings.Contains(info.Message, "检查更新失败"):
+	case info.Error:
 		status.Phase = "error"
 	default:
 		status.Phase = "current"
@@ -209,7 +268,7 @@ func (s *CloudService) DownloadUpdate() UpdateStatus {
 		failed := s.GetUpdateStatus()
 		failed.Phase = "error"
 		failed.Message = err.Error()
-		failed.Prompt = s.promptsEnabled()
+		failed.Prompt = s.promptsEnabled() && s.updatesDismissed() != failed.Latest
 		s.setUpdateStatus(failed)
 		return failed
 	}
@@ -240,9 +299,12 @@ func (s *CloudService) stageUpdate(status UpdateStatus) error {
 	if err := allowedUpdateURL(status.Download); err != nil {
 		return err
 	}
-	dir := filepath.Join(s.updateDir(), status.Latest)
+	dir, err := safeUpdateSubdir(s.updateDir(), status.Latest)
+	if err != nil {
+		return err
+	}
 	name := filepath.Base(status.Download)
-	if name == "" || name == "." || name == "/" {
+	if name == "" || name == "." || name == "/" || name == ".." {
 		name = "Askable-update"
 	}
 	archive := filepath.Join(dir, name)
@@ -257,6 +319,20 @@ func (s *CloudService) stageUpdate(status UpdateStatus) error {
 		return err
 	}
 	if err := verifyUpdateSHA256(archive, status.SHA256); err != nil {
+		return err
+	}
+	sigPlat := strings.TrimSpace(status.Platform)
+	if sigPlat == "" {
+		sigPlat = runtime.GOOS
+	}
+	sigArch := strings.TrimSpace(status.Arch)
+	if sigArch == "" {
+		sigArch = runtime.GOARCH
+	}
+	if sigPlat != runtime.GOOS || (sigArch != runtime.GOARCH && sigArch != "any") {
+		return fmt.Errorf("更新包平台不匹配")
+	}
+	if err := verifyUpdateSignature(status.Latest, sigPlat, sigArch, status.SHA256, status.Signature, status.SignatureKid); err != nil {
 		return err
 	}
 	staging := filepath.Join(dir, "staging")
@@ -284,25 +360,48 @@ func (s *CloudService) DismissUpdatePrompt() UpdateStatus {
 // InstallUpdate replaces the installed app and relaunches it.
 func (s *CloudService) InstallUpdate() (UpdateStatus, error) {
 	s.ensureUpdateRuntime()
-	status := s.GetUpdateStatus()
+	s.updates.mu.Lock()
+	if s.updates.installing || s.updates.downloading {
+		status := s.updates.status
+		s.updates.mu.Unlock()
+		return status, fmt.Errorf("更新任务正在进行中")
+	}
+	status := s.updates.status
 	if status.Phase != "downloaded" || status.Latest == "" {
+		s.updates.mu.Unlock()
 		return status, fmt.Errorf("更新尚未下载完成")
 	}
+	s.updates.installing = true
+	s.updates.mu.Unlock()
+	resetInstalling := func() {
+		s.updates.mu.Lock()
+		s.updates.installing = false
+		s.updates.mu.Unlock()
+	}
+
 	target, kind, err := currentInstallTarget()
 	if err != nil {
+		resetInstalling()
 		status.Phase = "error"
 		status.Message = err.Error()
 		status.CanInstall = false
 		s.setUpdateStatus(status)
 		return status, err
 	}
-	staging := filepath.Join(s.updateDir(), status.Latest, "staging")
-	payload, err := stagedUpdatePayload(staging)
+	updateDir, err := safeUpdateSubdir(s.updateDir(), status.Latest)
 	if err != nil {
+		resetInstalling()
 		return status, err
 	}
-	script, args, err := writeInstallHelper(filepath.Join(s.updateDir(), status.Latest), target, payload, kind, os.Getpid())
+	staging := filepath.Join(updateDir, "staging")
+	payload, err := stagedUpdatePayload(staging)
 	if err != nil {
+		resetInstalling()
+		return status, err
+	}
+	script, args, err := writeInstallHelper(updateDir, target, payload, kind, os.Getpid())
+	if err != nil {
+		resetInstalling()
 		return status, err
 	}
 	if runtime.GOOS == "windows" {
@@ -311,11 +410,9 @@ func (s *CloudService) InstallUpdate() (UpdateStatus, error) {
 		err = startDetached("/bin/sh", append([]string{script}, args...))
 	}
 	if err != nil {
+		resetInstalling()
 		return status, fmt.Errorf("无法启动安装程序：%w", err)
 	}
-	s.updates.mu.Lock()
-	s.updates.installing = true
-	s.updates.mu.Unlock()
 	status.Phase = "installing"
 	status.Message = "正在重启并安装 " + status.Latest + "。"
 	status.Prompt = true

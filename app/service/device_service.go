@@ -161,14 +161,14 @@ func (s *DeviceService) ListDevices() []DevicePeer {
 
 // SetDiscovery enables or disables LAN discovery.
 func (s *DeviceService) SetDiscovery(enabled bool) (model.AppPrefs, error) {
-	s.mu.Lock()
-	if enabled && s.prefs.LocalhostOnly {
-		s.mu.Unlock()
+	if enabled && readPrefsSnapshot(s.prefs).LocalhostOnly {
 		return s.snapshotPrefs(), fmt.Errorf("仅本机访问时不能开启设备发现")
 	}
-	s.prefs.DeviceDiscovery = enabled
-	s.persistLocked()
-	prefs := *s.prefs
+	s.mu.Lock()
+	prefs := mutatePrefs(s.prefs, func(p *model.AppPrefs) { p.DeviceDiscovery = enabled })
+	if s.store != nil {
+		_ = s.store.SavePrefs(prefs)
+	}
 	s.mu.Unlock()
 	s.emitPrefs(prefs)
 	s.ApplyPrefs()
@@ -177,25 +177,31 @@ func (s *DeviceService) SetDiscovery(enabled bool) (model.AppPrefs, error) {
 
 // SetCollab enables or disables collaboration. Enabling creates a device token when none is set.
 func (s *DeviceService) SetCollab(enabled bool) (model.AppPrefs, error) {
-	s.mu.Lock()
-	if enabled && s.prefs.LocalhostOnly {
-		s.mu.Unlock()
-		return s.snapshotPrefs(), fmt.Errorf("仅本机访问时不能开启协同控制")
+	cur := readPrefsSnapshot(s.prefs)
+	if enabled && cur.LocalhostOnly {
+		return cur, fmt.Errorf("仅本机访问时不能开启协同控制")
 	}
-	if enabled && strings.TrimSpace(s.prefs.DeviceToken) == "" {
+	var newToken string
+	if enabled && strings.TrimSpace(cur.DeviceToken) == "" {
 		token, err := randomDeviceToken()
 		if err != nil {
-			s.mu.Unlock()
-			return s.snapshotPrefs(), err
+			return cur, err
 		}
-		s.prefs.DeviceToken = token
+		newToken = token
 	}
-	s.prefs.DeviceCollab = enabled
+	s.mu.Lock()
+	prefs := mutatePrefs(s.prefs, func(p *model.AppPrefs) {
+		if newToken != "" && strings.TrimSpace(p.DeviceToken) == "" {
+			p.DeviceToken = newToken
+		}
+		p.DeviceCollab = enabled
+	})
 	if !enabled {
 		s.sessions = map[string]*deviceSession{}
 	}
-	s.persistLocked()
-	prefs := *s.prefs
+	if s.store != nil {
+		_ = s.store.SavePrefs(prefs)
+	}
 	s.mu.Unlock()
 	s.emitPrefs(prefs)
 	if s.bus != nil {
@@ -211,14 +217,14 @@ func (s *DeviceService) Connect(id, token string) ([]DevicePeer, error) {
 	if id == "" || token == "" {
 		return s.ListDevices(), fmt.Errorf("连接设备需要设备令牌")
 	}
-	s.mu.Lock()
-	if !s.prefs.DeviceCollab || strings.TrimSpace(s.prefs.DeviceToken) == "" {
-		s.mu.Unlock()
+	cur := readPrefsSnapshot(s.prefs)
+	if !cur.DeviceCollab || strings.TrimSpace(cur.DeviceToken) == "" {
 		return s.ListDevices(), fmt.Errorf("请先开启协同控制并设置设备令牌")
 	}
+	s.mu.Lock()
 	peer, ok := s.peers[id]
 	localName := s.localNameLocked()
-	localID := s.prefs.DeviceID
+	localID := cur.DeviceID
 	localPort := s.localPortLocked()
 	s.mu.Unlock()
 	if !ok {
@@ -412,11 +418,10 @@ func (s *DeviceService) serveCollabInfo(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *DeviceService) authorizeCollab(w http.ResponseWriter, r *http.Request) bool {
-	s.mu.Lock()
-	collab := s.prefs.DeviceCollab
-	token := strings.TrimSpace(s.prefs.DeviceToken)
-	localhostOnly := s.prefs.LocalhostOnly
-	s.mu.Unlock()
+	p := readPrefsSnapshot(s.prefs)
+	collab := p.DeviceCollab
+	token := strings.TrimSpace(p.DeviceToken)
+	localhostOnly := p.LocalhostOnly
 	if localhostOnly && !requestIsLoopback(r) {
 		http.Error(w, "仅本机访问", http.StatusForbidden)
 		return false
@@ -456,13 +461,14 @@ func (s *DeviceService) announce() {
 		s.mu.Unlock()
 		return
 	}
+	p := readPrefsSnapshot(s.prefs)
 	msg := deviceAnnouncement{
 		V:      1,
 		App:    "askable",
-		ID:     s.prefs.DeviceID,
+		ID:     p.DeviceID,
 		Name:   s.localNameLocked(),
 		Port:   s.localPortLocked(),
-		Collab: s.prefs.DeviceCollab && strings.TrimSpace(s.prefs.DeviceToken) != "",
+		Collab: p.DeviceCollab && strings.TrimSpace(p.DeviceToken) != "",
 	}
 	conn := s.udp
 	s.mu.Unlock()
@@ -560,13 +566,26 @@ func (s *DeviceService) readDiscovery(conn *net.UDPConn) {
 			continue
 		}
 		s.mu.Lock()
-		if msg.ID == s.prefs.DeviceID {
+		if msg.ID == readPrefsSnapshot(s.prefs).DeviceID {
 			s.mu.Unlock()
 			continue
 		}
 		name := strings.TrimSpace(msg.Name)
 		if name == "" {
 			name = addr.IP.String()
+		}
+		if _, exists := s.peers[msg.ID]; !exists && len(s.peers) >= 128 {
+			cutoff := time.Now().Add(-devicePeerTTL)
+			for id := range s.peers {
+				if seen, ok := s.peerSeen[id]; !ok || seen.Before(cutoff) {
+					delete(s.peers, id)
+					delete(s.peerSeen, id)
+				}
+			}
+			if len(s.peers) >= 128 {
+				s.mu.Unlock()
+				continue
+			}
 		}
 		s.peers[msg.ID] = DevicePeer{
 			ID:     msg.ID,
@@ -581,7 +600,8 @@ func (s *DeviceService) readDiscovery(conn *net.UDPConn) {
 }
 
 func (s *DeviceService) discoveryAllowedLocked() bool {
-	return s.prefs != nil && s.prefs.DeviceDiscovery && !s.prefs.LocalhostOnly
+	p := readPrefsSnapshot(s.prefs)
+	return p.DeviceDiscovery && !p.LocalhostOnly
 }
 
 func (s *DeviceService) expireLocked(now time.Time) {
@@ -601,20 +621,24 @@ func (s *DeviceService) expireLocked(now time.Time) {
 func (s *DeviceService) ensureDeviceID() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if strings.TrimSpace(s.prefs.DeviceID) != "" {
+	if strings.TrimSpace(readPrefsSnapshot(s.prefs).DeviceID) != "" {
 		return
 	}
+	var id string
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		s.prefs.DeviceID = fmt.Sprintf("dev-%d", time.Now().UnixNano())
+		id = fmt.Sprintf("dev-%d", time.Now().UnixNano())
 	} else {
-		s.prefs.DeviceID = hex.EncodeToString(b[:])
+		id = hex.EncodeToString(b[:])
 	}
-	s.persistLocked()
+	snap := mutatePrefs(s.prefs, func(p *model.AppPrefs) { p.DeviceID = id })
+	if s.store != nil {
+		_ = s.store.SavePrefs(snap)
+	}
 }
 
 func (s *DeviceService) localNameLocked() string {
-	if name := strings.TrimSpace(s.prefs.DeviceName); name != "" {
+	if name := strings.TrimSpace(readPrefsSnapshot(s.prefs).DeviceName); name != "" {
 		return name
 	}
 	return "Askable"
@@ -626,23 +650,20 @@ func (s *DeviceService) localPortLocked() int {
 			return port
 		}
 	}
-	if s.prefs != nil && s.prefs.ProxyPort > 0 {
-		return s.prefs.ProxyPort
+	if p := readPrefsSnapshot(s.prefs); p.ProxyPort > 0 {
+		return p.ProxyPort
 	}
 	return 9000
 }
 
 func (s *DeviceService) persistLocked() {
 	if s.store != nil && s.prefs != nil {
-		_ = s.store.SavePrefs(*s.prefs)
+		_ = s.store.SavePrefs(readPrefsSnapshot(s.prefs))
 	}
 }
 
 func (s *DeviceService) snapshotPrefs() model.AppPrefs {
-	if s.prefs == nil {
-		return model.AppPrefs{}
-	}
-	return *s.prefs
+	return readPrefsSnapshot(s.prefs)
 }
 
 func (s *DeviceService) emitPrefs(prefs model.AppPrefs) {

@@ -23,6 +23,7 @@ import {
   useAppStore,
   type RestTabState,
 } from '../../store/appStore';
+import { encodeUtf8Base64 } from '../../lib/utf8Base64';
 import { api } from '../../services/api';
 import { useWorkspaceStore } from '../../store/workspaceStore';
 import { mergeHeaderRows, mergeScripts } from '../../lib/collectionInherit';
@@ -220,7 +221,10 @@ export const GrpcView: React.FC<{ tab: RestTabState }> = ({ tab }) => {
     if (!next.length || next[next.length - 1]?.key || next[next.length - 1]?.value) {
       next.push({ key: '', value: '' });
     }
-    updateRestTab(tab.id, { headers: next });
+    // Strip internal HTTP headers silently without marking an untouched gRPC tab dirty.
+    useAppStore.setState((s) => ({
+      tabs: s.tabs.map((t) => (t.id === tab.id && t.kind === 'rest' ? { ...t, headers: next } : t)),
+    }));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tab.id]);
 
@@ -270,7 +274,7 @@ export const GrpcView: React.FC<{ tab: RestTabState }> = ({ tab }) => {
     const prev = useAppStore.getState().tabs.find((t) => t.id === tab.id);
     const list =
       prev && prev.kind === 'rest' && Array.isArray(prev.grpcMessages) ? prev.grpcMessages : [];
-    updateRestTab(tab.id, { grpcMessages: [...list, next] });
+    updateRestTab(tab.id, { grpcMessages: [...list, next].slice(-2000) });
   };
 
   const handleSave = async () => {
@@ -374,7 +378,7 @@ export const GrpcView: React.FC<{ tab: RestTabState }> = ({ tab }) => {
     };
 
     if (authType === 'basic' && authUser) {
-      upsert('authorization', `Basic ${btoa(`${authUser}:${authPass || ''}`)}`);
+      upsert('authorization', `Basic ${encodeUtf8Base64(`${authUser}:${authPass || ''}`)}`);
     } else if (authType === 'bearer' && authToken) {
       upsert('authorization', `Bearer ${authToken}`);
     } else if (authType === 'apikey' && authKey && authApiKeyIn !== 'query') {

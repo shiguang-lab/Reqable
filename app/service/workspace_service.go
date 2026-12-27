@@ -498,8 +498,8 @@ func (s *WorkspaceService) ListSpecFolders() ([]string, error) {
 // CreateSpecFolder creates an empty Protobuf specification folder under the app data dir.
 func (s *WorkspaceService) CreateSpecFolder(name string) ([]string, error) {
 	name = strings.TrimSpace(name)
-	if name == "" {
-		return nil, fmt.Errorf("规范文件夹名称不能为空")
+	if err := validateSpecSegment(name); err != nil {
+		return nil, fmt.Errorf("规范文件夹名称无效")
 	}
 	folders, err := s.ListSpecFolders()
 	if err != nil {
@@ -529,14 +529,36 @@ func (s *WorkspaceService) ListSpecs() ([]model.SavedSpecFile, error) {
 	return items, nil
 }
 
+func validateSpecSegment(raw string) error {
+	v := strings.TrimSpace(raw)
+	if v == "" || v == "." || v == ".." || strings.ContainsAny(v, `/\:`+"\x00") || filepath.IsAbs(v) {
+		return fmt.Errorf("invalid spec path segment")
+	}
+	return nil
+}
+
 // ResolveSpecPath returns the absolute path of a saved Protobuf file under dataDir/specs.
 func (s *WorkspaceService) ResolveSpecPath(folder, name string) (string, error) {
 	folder = strings.TrimSpace(folder)
 	name = strings.TrimSpace(name)
-	if folder == "" || name == "" {
+	if err := validateSpecSegment(folder); err != nil {
 		return "", fmt.Errorf("规范文件无效")
 	}
-	path := filepath.Join(s.store.DataDir(), "specs", folder, name)
+	if err := validateSpecSegment(name); err != nil {
+		return "", fmt.Errorf("规范文件无效")
+	}
+	root := filepath.Join(s.store.DataDir(), "specs")
+	if resolvedRoot, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolvedRoot
+	}
+	path := filepath.Join(root, folder, name)
+	if resolvedPath, err := filepath.EvalSymlinks(path); err == nil {
+		path = resolvedPath
+	}
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("规范文件无效")
+	}
 	info, err := os.Stat(path)
 	if err != nil || info.IsDir() {
 		return "", fmt.Errorf("规范文件不存在")
@@ -548,11 +570,11 @@ func (s *WorkspaceService) ResolveSpecPath(folder, name string) (string, error) 
 func (s *WorkspaceService) SaveSpec(spec model.SavedSpecFile) ([]model.SavedSpecFile, error) {
 	spec.Folder = strings.TrimSpace(spec.Folder)
 	spec.Name = strings.TrimSpace(spec.Name)
-	if spec.Folder == "" {
-		return nil, fmt.Errorf("请选择一个规范文件夹")
+	if err := validateSpecSegment(spec.Folder); err != nil {
+		return nil, fmt.Errorf("规范文件夹名称无效")
 	}
-	if spec.Name == "" {
-		return nil, fmt.Errorf("名称不能为空")
+	if err := validateSpecSegment(spec.Name); err != nil {
+		return nil, fmt.Errorf("规范文件名称无效")
 	}
 	if !strings.HasSuffix(strings.ToLower(spec.Name), ".proto") {
 		spec.Name += ".proto"
@@ -624,8 +646,12 @@ func (s *WorkspaceService) DeleteSpec(id string) ([]model.SavedSpecFile, error) 
 	if err := s.store.SaveSpecs(next); err != nil {
 		return nil, err
 	}
-	if removed != nil && removed.Folder != "" && removed.Name != "" {
-		_ = os.Remove(filepath.Join(s.store.DataDir(), "specs", removed.Folder, removed.Name))
+	if removed != nil && validateSpecSegment(removed.Folder) == nil && validateSpecSegment(removed.Name) == nil {
+		root := filepath.Join(s.store.DataDir(), "specs")
+		target := filepath.Join(root, strings.TrimSpace(removed.Folder), strings.TrimSpace(removed.Name))
+		if rel, err := filepath.Rel(root, target); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			_ = os.Remove(target)
+		}
 	}
 	return next, nil
 }
@@ -789,6 +815,12 @@ func estimateSessionBytes(records []*model.TrafficRecord) int64 {
 			continue
 		}
 		total += int64(512 + len(rec.URL) + len(rec.ReqBody) + len(rec.ReqBodyText) + len(rec.ReqBodyHex) + len(rec.RespBodyText) + len(rec.RespBodyHex) + len(rec.ReqRaw) + len(rec.RespRaw))
+		for _, f := range rec.WSFrames {
+			total += int64(len(f.PayloadText) + len(f.PayloadHex) + 64)
+		}
+		if rec.TLS != nil && rec.TLS.Certificate != nil {
+			total += int64(len(rec.TLS.Certificate.PEM))
+		}
 		for _, h := range rec.ReqHeaders {
 			total += int64(len(h.Key) + len(h.Value) + 16)
 		}
@@ -828,6 +860,14 @@ func (s *WorkspaceService) putDebugSessionCache(id string, records []*model.Traf
 		if old.blobStore != nil && old.blobStore != blobStore {
 			toClose = append(toClose, old.blobStore)
 		}
+		// Move existing key to tail for true LRU eviction.
+		for i, k := range s.histCacheOrder {
+			if k == id {
+				s.histCacheOrder = append(s.histCacheOrder[:i], s.histCacheOrder[i+1:]...)
+				break
+			}
+		}
+		s.histCacheOrder = append(s.histCacheOrder, id)
 	} else {
 		s.histCacheOrder = append(s.histCacheOrder, id)
 	}
@@ -1095,6 +1135,9 @@ func (s *WorkspaceService) ActivateParkedSession(parkedSessionID string, history
 	if parkedSessionID != "" {
 		targetRecords, err = s.loadParkedSessionRecords(parkedSessionID)
 	} else if historySessionID != "" {
+		if err := s.debugSessionWithinRetention(historySessionID); err != nil {
+			return ParkedSessionResult{}, err
+		}
 		targetRecords, err = s.store.LoadDebugSession(historySessionID)
 	} else {
 		return ParkedSessionResult{}, fmt.Errorf("session id is empty")

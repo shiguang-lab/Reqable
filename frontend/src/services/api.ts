@@ -201,9 +201,9 @@ export const api = {
     if (!isWailsEnv()) return [];
     return (await Call.ByName('github.com/askable/askable/app/service.ReportService.ClearReports')) as import('../types/models').ReportEntry[];
   },
-  async checkUpdate(): Promise<{ current: string; latest?: string; download: string; message: string; updateAvailable?: string; sha256?: string; notes?: string }> {
-    if (!isWailsEnv()) return { current: '1.0.0', download: '', message: '当前版本 1.0.0', updateAvailable: 'false' };
-    return (await Call.ByName('github.com/askable/askable/app/service.PlatformService.CheckUpdate')) as { current: string; latest?: string; download: string; message: string; updateAvailable?: string; sha256?: string; notes?: string };
+  async checkUpdate(): Promise<{ current: string; latest?: string; download: string; message: string; updateAvailable?: boolean; sha256?: string; signature?: string; signatureKid?: string; platform?: string; arch?: string; notes?: string; error?: boolean }> {
+    if (!isWailsEnv()) return { current: '1.0.0', download: '', message: '当前版本 1.0.0', updateAvailable: false };
+    return (await Call.ByName('github.com/askable/askable/app/service.PlatformService.CheckUpdate')) as { current: string; latest?: string; download: string; message: string; updateAvailable?: boolean; sha256?: string; signature?: string; signatureKid?: string; platform?: string; arch?: string; notes?: string; error?: boolean };
   },
   async getUpdateStatus(): Promise<import('../types/models').UpdateStatus> {
     if (!isWailsEnv()) return { phase: 'idle', current: '1.0.0', percent: 0, message: '', canInstall: false, prompt: false };

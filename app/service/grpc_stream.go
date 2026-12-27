@@ -62,6 +62,7 @@ type restGrpcStream struct {
 	script    GrpcInvokeInput
 	start     time.Time
 	mu        sync.Mutex
+	writeMu   sync.Mutex
 	reqMsgs   []string
 	respMsgs  []string
 	closed    bool
@@ -322,7 +323,10 @@ func (session *restGrpcStream) writeJSON(payload string) error {
 	if err != nil {
 		return errors.New("请求体无效: " + err.Error())
 	}
-	if err := writeGRPCFrame(session.pw, wire); err != nil {
+	session.writeMu.Lock()
+	err = writeGRPCFrame(session.pw, wire)
+	session.writeMu.Unlock()
+	if err != nil {
 		return err
 	}
 	session.mu.Lock()

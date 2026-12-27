@@ -2,7 +2,9 @@ package service
 
 import (
 	"archive/zip"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +23,15 @@ func TestAllowedUpdateURL(t *testing.T) {
 	}
 	if err := allowedUpdateURL("http://github.com/shiguang-lab/Reqable/releases/download/v1.0.3/Askable.zip"); err == nil {
 		t.Fatal("expected http update URL to be rejected")
+	}
+	if err := allowedUpdateURL("https://evil.githubusercontent.com/Askable.zip"); err == nil {
+		t.Fatal("expected arbitrary githubusercontent subdomain to be rejected")
+	}
+	if err := allowedUpdateURL("https://github.com/shiguang-lab/Reqable/releases/download/../../evil/Askable.zip"); err == nil {
+		t.Fatal("expected path traversal in update URL to be rejected")
+	}
+	if _, err := safeUpdateSubdir(t.TempDir(), "../../etc"); err == nil {
+		t.Fatal("expected path traversal in update version to be rejected")
 	}
 }
 
@@ -111,5 +122,27 @@ func TestExtractDarwinAppArchive(t *testing.T) {
 	}
 	if filepath.Base(payload) != "Askable.app" {
 		t.Fatalf("payload = %s", payload)
+	}
+}
+
+func TestVerifyUpdateSignature(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := DefaultUpdatePublicKeys
+	DefaultUpdatePublicKeys = map[string]string{"k1": base64.RawURLEncoding.EncodeToString(pub)}
+	t.Cleanup(func() { DefaultUpdatePublicKeys = prev })
+
+	sha := "abcdef1234"
+	sig := base64.RawURLEncoding.EncodeToString(ed25519.Sign(priv, []byte("1.2.0|darwin|arm64|"+sha)))
+	if err := verifyUpdateSignature("1.2.0", "darwin", "arm64", sha, sig, "k1"); err != nil {
+		t.Fatalf("expected valid signature, got %v", err)
+	}
+	if err := verifyUpdateSignature("1.2.0", "darwin", "arm64", "tampered", sig, "k1"); err == nil {
+		t.Fatal("expected tampered hash to fail signature verification")
+	}
+	if err := verifyUpdateSignature("1.2.0", "darwin", "arm64", sha, "", "k1"); err == nil {
+		t.Fatal("expected missing signature to fail when public keys are pinned")
 	}
 }

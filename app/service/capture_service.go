@@ -230,8 +230,11 @@ func (s *CaptureService) ClearFavorites() {
 // SetRecording enables or pauses traffic recording.
 func (s *CaptureService) SetRecording(enabled bool) bool {
 	s.captureMgr.SetRecording(enabled)
+	sharedPrefsMu.Lock()
 	s.prefs.Recording = enabled
-	_ = s.store.SavePrefs(*s.prefs)
+	snap := *s.prefs
+	sharedPrefsMu.Unlock()
+	_ = s.store.SavePrefs(snap)
 	s.bus.NotifyTrafficChanged()
 	return enabled
 }
@@ -857,12 +860,12 @@ func (s *CaptureService) dispatchHTTPRequest(method, rawURL string, headers []mo
 		}
 		return rErr
 	}
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	_ = resp.Body.Close()
 	if !capturedByProxy {
-		s.injectReplayRecord(req, headers, body, resp, respBody, start, nil)
+		s.injectReplayRecord(req, headers, body, resp, respBody, start, readErr)
 	}
-	return nil
+	return readErr
 }
 
 func (s *CaptureService) injectReplayRecord(
@@ -1039,7 +1042,6 @@ func (s *CaptureService) newReplayTransport(proxyMode string) *http.Transport {
 		MaxIdleConns:        64,
 		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     90 * time.Second,
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
 	}
 	s.applyReplayProxy(tr, proxyMode)
 	if proxyMode == "debug" && s.proxySrv != nil {
@@ -1050,8 +1052,7 @@ func (s *CaptureService) newReplayTransport(proxyMode string) *http.Transport {
 			}
 			pool.AppendCertsFromPEM(certMgr.CACertPEM())
 			tr.TLSClientConfig = &tls.Config{
-				RootCAs:            pool,
-				InsecureSkipVerify: true,
+				RootCAs: pool,
 			}
 		}
 	}

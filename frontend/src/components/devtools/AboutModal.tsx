@@ -54,7 +54,7 @@ export const AboutModal: React.FC = () => {
     void (async () => {
       const checked = await api.checkUpdate();
       let status = await api.getUpdateStatus();
-      if (checked.updateAvailable === 'true' && status.phase !== 'downloaded' && status.phase !== 'downloading') {
+      if (checked.updateAvailable && status.phase !== 'downloaded' && status.phase !== 'downloading') {
         status = await api.downloadUpdate();
       }
       useAppStore.getState().applyUpdateStatus({ ...status, prompt: true });

@@ -43,7 +43,16 @@ export const UpdateModal: React.FC = () => {
       applyUpdateStatus(next);
       return;
     }
-    if (status.phase === 'error' || status.phase === 'available') {
+    if (status.phase === 'error') {
+      if (!status.latest || !status.download) {
+        await api.checkUpdate();
+        applyUpdateStatus(await api.getUpdateStatus());
+        return;
+      }
+      applyUpdateStatus(await api.downloadUpdate());
+      return;
+    }
+    if (status.phase === 'available') {
       applyUpdateStatus(await api.downloadUpdate());
       return;
     }

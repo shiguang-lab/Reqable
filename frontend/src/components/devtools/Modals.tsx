@@ -318,7 +318,7 @@ export const CertModal: React.FC = () => {
                   </Box>
 
                   <Box sx={{ display: 'flex', flexShrink: 0, flexDirection: 'column', alignItems: 'center' }}>
-                    <Box sx={{ mb: '18px', fontSize: 'var(--fs-lg)', lineHeight: 'on', color: 'var(--text-secondary)' }}>
+                    <Box sx={{ mb: '18px', fontSize: 'var(--fs-lg)', lineHeight: 'normal', color: 'var(--text-secondary)' }}>
                       安装到其他设备或应用程序
                     </Box>
                     <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '21px' }}>
@@ -338,7 +338,7 @@ export const CertModal: React.FC = () => {
                           sx={{ display: 'flex', height: '59px', width: '64px', cursor: 'pointer', flexDirection: 'column', alignItems: 'center', justifyContent: 'space-between', borderRadius: '6px', border: '1px solid var(--border-subtle)', borderColor: '#464648', backgroundColor: '#2b2b2c', pb: '8px', pt: '6px', color: '#ebebef', transition: 'background-color 150ms, border-color 150ms, color 150ms, fill 150ms, stroke 150ms', '&:hover': { borderColor: '#606064', backgroundColor: '#353537' } }}
                         >
                           <AskableGlyph code={tile.glyph} size={29} />
-                          <Box component="span" sx={{ fontSize: 'var(--fs-base)', lineHeight: 'on' }}>{tile.label}</Box>
+                          <Box component="span" sx={{ fontSize: 'var(--fs-base)', lineHeight: 'normal' }}>{tile.label}</Box>
                         </ButtonBase>
                       ))}
                     </Box>
@@ -766,7 +766,7 @@ export const SettingsModal: React.FC = () => {
           </Box>
 
           <Box>
-            <Box sx={{ mb: '0.5rem', fontWeight: 600 }}>11 种强调色</Box>
+            <Box sx={{ mb: '0.5rem', fontWeight: 600 }}>16 种强调色</Box>
             <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: '0.625rem' }}>
               {ACCENT_PRESETS.map((p) => {
                 const active = prefs.accentColor.toLowerCase() === p.color.toLowerCase();
@@ -1020,7 +1020,7 @@ export const CommandPaletteModal: React.FC = () => {
         id: 'settings',
         title: '设置',
         badge: '设置',
-        desc: '调整主题、11 种强调色及工作台设置',
+        desc: '调整主题、16 种强调色及工作台设置',
         icon: <Palette size={ICON_MD} />,
         run: () => setSettingsModalOpen(true),
       },
@@ -1522,6 +1522,11 @@ export const SaveApiModal: React.FC = () => {
           wsPingIntervalSec: persisted.wsPingIntervalSec,
           bodyFileName: persisted.bodyFileName,
           bodyFileSize: persisted.bodyFileSize,
+          grpcProtoSource: persisted.grpcProtoSource,
+          grpcProtoPath: persisted.grpcProtoPath,
+          grpcImportPaths: persisted.grpcImportPaths,
+          grpcMethod: persisted.grpcMethod,
+          grpcBytesBase64: persisted.grpcBytesBase64,
         });
         useAppStore.getState().updateRestTab(payload.restTabId, {
           title: trimmedName,
@@ -3207,7 +3212,7 @@ export const CustomizeQuickbarModal: React.FC = () => {
               sx={[{ display: 'flex', cursor: 'pointer', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: '0.5rem', borderRadius: '6px', py: '0.5rem', transition: 'background-color 150ms, border-color 150ms, color 150ms, fill 150ms, stroke 150ms', '&:hover': { backgroundColor: 'var(--bg-hover)' } }, active ? { color: 'var(--askable-green)' } : { color: 'var(--text-primary)' }]}
             >
               <Box component="span" sx={{ display: 'flex', height: '1.5rem', alignItems: 'center', justifyContent: 'center' }}>{item.renderIcon()}</Box>
-              <Box component="span" sx={{ fontSize: 'var(--fs-base)', lineHeight: 'on', whiteSpace: 'nowrap' }}>{item.label}</Box>
+              <Box component="span" sx={{ fontSize: 'var(--fs-base)', lineHeight: 'normal', whiteSpace: 'nowrap' }}>{item.label}</Box>
             </ButtonBase>
           );
         })}
@@ -3283,6 +3288,7 @@ export const SaveSearchModal: React.FC = () => {
               savedSearches.map((item) => (
                 <Box
                   key={item.id}
+                  className="group"
                   sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderRadius: '4px', px: '0.625rem', py: '0.375rem', '&:hover': { backgroundColor: 'var(--bg-hover)' } }}
                 >
                   <ButtonBase
@@ -3411,7 +3417,8 @@ const SHORTCUT_GROUPS: Array<{
       { keys: 'F10', desc: '切换无痕模式' },
       { keys: '⌥⌘P', desc: 'SSL 代理设置' },
       { keys: '⌘F', desc: '展开 / 聚焦搜索栏' },
-      { keys: '⌘K', desc: '清空工作台抓包列表' },
+      { keys: '⌘K', desc: '打开命令面板' },
+      { keys: '⇧⌘R', desc: '清空工作台抓包列表' },
     ],
   },
   {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -74,7 +75,12 @@ type UpdateInfo struct {
 	Message         string `json:"message"`
 	UpdateAvailable bool   `json:"updateAvailable"`
 	SHA256          string `json:"sha256,omitempty"`
+	Signature       string `json:"signature,omitempty"`
+	SignatureKid    string `json:"signatureKid,omitempty"`
+	Platform        string `json:"platform,omitempty"`
+	Arch            string `json:"arch,omitempty"`
 	Notes           string `json:"notes,omitempty"`
+	Error           bool   `json:"error,omitempty"`
 }
 
 type cloudSyncState struct {
@@ -117,9 +123,12 @@ type remoteSnapshot struct {
 	} `json:"manifest"`
 }
 
+var errCloudConflict = errors.New("conflict")
+
 // CloudService syncs workspace documents and checks the release feed.
 type CloudService struct {
 	mu          sync.Mutex
+	syncMu      sync.Mutex
 	store       *storage.Store
 	auth        *AuthService
 	settings    *SettingsService
@@ -168,7 +177,7 @@ func (s *CloudService) Status() CloudSyncStatus {
 		LastSyncAt: state.LastSyncAt,
 		LastError:  state.LastError,
 	}
-	if !out.SignedIn {
+	if !out.SignedIn || (out.Plan != "pro" && out.Plan != "ultra") {
 		return out
 	}
 	man, err := s.fetchManifest()
@@ -187,6 +196,8 @@ func (s *CloudService) Status() CloudSyncStatus {
 // Push uploads local workspace documents that changed since the last sync.
 // strategy "local" overwrites a conflicting cloud copy with this device.
 func (s *CloudService) Push(strategy string) (CloudSyncResult, error) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
 	if err := s.requireAccount(); err != nil {
 		return CloudSyncResult{}, err
 	}
@@ -240,7 +251,7 @@ func (s *CloudService) Push(strategy string) (CloudSyncResult, error) {
 		}
 		rev, _, putErr := s.putDocument(name, base, raw)
 		if putErr != nil {
-			if strings.Contains(putErr.Error(), "conflict") && !force {
+			if errors.Is(putErr, errCloudConflict) && !force {
 				result.Conflicts = append(result.Conflicts, name)
 				continue
 			}
@@ -269,6 +280,8 @@ func (s *CloudService) Push(strategy string) (CloudSyncResult, error) {
 
 // Pull downloads cloud documents. strategy "remote" replaces local conflicts with the cloud copy.
 func (s *CloudService) Pull(strategy string) (CloudSyncResult, error) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
 	if err := s.requireAccount(); err != nil {
 		return CloudSyncResult{}, err
 	}
@@ -285,6 +298,7 @@ func (s *CloudService) Pull(strategy string) (CloudSyncResult, error) {
 	result := CloudSyncResult{OK: true}
 	force := strategy == "remote"
 	applied := false
+	appliedDocs := make(map[string]bool)
 	for _, doc := range snap.Manifest.Documents {
 		raw := local[doc.Name]
 		last := state.Documents[doc.Name]
@@ -308,6 +322,7 @@ func (s *CloudService) Pull(strategy string) (CloudSyncResult, error) {
 			return CloudSyncResult{}, err
 		}
 		state.Documents[doc.Name] = cloudDocSyncState{Revision: doc.Revision, SHA256: hashJSON(doc.Content)}
+		appliedDocs[doc.Name] = true
 		result.Downloaded++
 		applied = true
 	}
@@ -324,6 +339,9 @@ func (s *CloudService) Pull(strategy string) (CloudSyncResult, error) {
 		}
 		if localAfter, _, readErr := s.readLocal(); readErr == nil {
 			for _, name := range syncDocumentOrder {
+				if !appliedDocs[name] {
+					continue
+				}
 				prev := state.Documents[name]
 				if prev.Revision == 0 {
 					continue
@@ -362,29 +380,43 @@ func (s *CloudService) CheckUpdate() UpdateInfo {
 		s.origin, url.QueryEscape(queryChannel), url.QueryEscape(runtime.GOOS), url.QueryEscape(runtime.GOARCH), url.QueryEscape(current))
 	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 	if err != nil {
-		return UpdateInfo{Current: current, Message: "检查更新失败：" + err.Error()}
+		info := UpdateInfo{Current: current, Message: "检查更新失败：" + err.Error(), Error: true}
+		s.applyCheckResult(info, false)
+		return info
 	}
 	resp, err := s.http.Do(req)
 	if err != nil {
-		return UpdateInfo{Current: current, Message: "无法连接更新服务。当前版本 " + current + "。"}
+		info := UpdateInfo{Current: current, Message: "无法连接更新服务。当前版本 " + current + "。", Error: true}
+		s.applyCheckResult(info, false)
+		return info
 	}
 	defer resp.Body.Close()
 	var payload struct {
 		Latest          string `json:"latest"`
 		Download        string `json:"download"`
 		SHA256          string `json:"sha256"`
+		Signature       string `json:"signature"`
+		SignatureKid    string `json:"signatureKid"`
+		Platform        string `json:"platform"`
+		Arch            string `json:"arch"`
 		UpdateAvailable bool   `json:"updateAvailable"`
 		Message         string `json:"message"`
 		Notes           string `json:"notes"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 256<<10)).Decode(&payload); err != nil || resp.StatusCode != http.StatusOK {
-		return UpdateInfo{Current: current, Message: "更新服务返回异常。当前版本 " + current + "。"}
+		info := UpdateInfo{Current: current, Message: "更新服务返回异常。当前版本 " + current + "。", Error: true}
+		s.applyCheckResult(info, false)
+		return info
 	}
 	info := UpdateInfo{
 		Current:         current,
 		Latest:          payload.Latest,
 		Download:        payload.Download,
 		SHA256:          payload.SHA256,
+		Signature:       payload.Signature,
+		SignatureKid:    payload.SignatureKid,
+		Platform:        payload.Platform,
+		Arch:            payload.Arch,
 		Notes:           payload.Notes,
 		UpdateAvailable: payload.UpdateAvailable,
 	}
@@ -435,11 +467,12 @@ func RecordCrash(dataDir, message, stack string) {
 		"version": version.Version,
 		"at":      time.Now().UTC().Format(time.RFC3339),
 	})
-	_ = os.WriteFile(filepath.Join(dataDir, "crash-pending.json"), payload, 0o644)
+	_ = os.WriteFile(filepath.Join(dataDir, "crash-pending.json"), payload, 0o600)
 }
 
-// StartupReport uploads a pending crash and a launch event, then checks for updates.
+// StartupReport uploads a pending crash and a launch event, syncs server time, then checks for updates.
 func (s *CloudService) StartupReport() {
+	s.syncServerClock()
 	s.flushPendingCrash()
 	if s.prefEnabled(true, func(p model.AppPrefs) *bool { return p.UploadUsageStats }) {
 		plan := s.planName()
@@ -452,6 +485,73 @@ func (s *CloudService) StartupReport() {
 		})
 	}
 	s.startUpdateLoop()
+}
+
+func (s *CloudService) syncServerClock() {
+	if s.entitlement == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.origin+"/v1/time", nil)
+	if err != nil {
+		return
+	}
+	resp, err := s.http.Do(req)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return
+	}
+	var payload struct {
+		Unix int64 `json:"unix"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&payload); err != nil || payload.Unix <= 0 {
+		return
+	}
+	s.entitlement.Verifier().ObserveServerTime(payload.Unix)
+}
+
+// RemoteQuotaEnabled reports whether server-authoritative MCP quota checking is enabled.
+func (s *CloudService) RemoteQuotaEnabled() bool {
+	if s == nil || s.entitlement == nil || s.entitlement.Plan() == "ultra" {
+		return false
+	}
+	return s.origin != "" && !strings.HasPrefix(s.origin, "http://127.0.0.1:0")
+}
+
+// ConsumeRemoteMCPQuota checks the server-authoritative daily MCP quota (best-effort online; returns error only on 429).
+func (s *CloudService) ConsumeRemoteMCPQuota() error {
+	if s.planName() == "ultra" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.origin+"/v1/mcp/consume", nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("X-Askable-Device-ID", entitlement.DeviceID())
+	if s.auth != nil {
+		if token := s.auth.AccessToken(); token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+	}
+	resp, err := s.http.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		var payload struct {
+			Limit int `json:"limit"`
+		}
+		_ = json.NewDecoder(io.LimitReader(resp.Body, 4<<10)).Decode(&payload)
+		return fmt.Errorf("ERR_QUOTA_EXCEEDED:mcp.daily:%d", payload.Limit)
+	}
+	return nil
 }
 
 func (s *CloudService) flushPendingCrash() {
@@ -689,6 +789,10 @@ func (s *CloudService) putDocument(name string, base int64, content json.RawMess
 }
 
 func (s *CloudService) doJSON(method, path string, body any, dest any) error {
+	return s.doJSONWithRetry(method, path, body, dest, true)
+}
+
+func (s *CloudService) doJSONWithRetry(method, path string, body any, dest any, allowRefresh bool) error {
 	var reader io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -707,14 +811,25 @@ func (s *CloudService) doJSON(method, path string, body any, dest any) error {
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if token := s.auth.AccessToken(); token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	if s.auth != nil {
+		if token := s.auth.AccessToken(); token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
 	}
 	resp, err := s.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("无法连接 Askable 服务")
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized && allowRefresh && s.auth != nil {
+		if _, refreshErr := s.auth.RefreshUserInfo(); refreshErr == nil {
+			return s.doJSONWithRetry(method, path, body, dest, false)
+		} else if errors.Is(refreshErr, errUserInfoUnauthorized) || strings.Contains(refreshErr.Error(), "invalid_grant") {
+			return fmt.Errorf("登录已过期，请重新登录")
+		} else {
+			return fmt.Errorf("刷新登录状态失败：%w", refreshErr)
+		}
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
 		return err
@@ -729,7 +844,7 @@ func (s *CloudService) doJSON(method, path string, body any, dest any) error {
 		}
 	}
 	if resp.StatusCode == http.StatusConflict {
-		return fmt.Errorf("conflict")
+		return errCloudConflict
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var payload struct {
@@ -802,7 +917,29 @@ func (s *CloudService) saveState(state cloudSyncState) {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(s.statePath(), raw, 0o644)
+	path := s.statePath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".cloud_sync.tmp-*")
+	if err != nil {
+		return
+	}
+	tmp := f.Name()
+	_ = f.Chmod(0o600)
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	_ = f.Sync()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+	}
 }
 
 func (s *CloudService) rememberError(err error) {

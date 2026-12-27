@@ -194,13 +194,19 @@ func (e *RewriteEngine) ApplyRequest(req *http.Request, body []byte) (*http.Requ
 	}
 
 	if len(curBody) > 0 {
-		curReq.Body = io.NopCloser(bytes.NewReader(curBody))
-		curReq.ContentLength = int64(len(curBody))
+		bodyCopy := append([]byte(nil), curBody...)
+		curReq.Body = io.NopCloser(bytes.NewReader(bodyCopy))
+		curReq.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(bodyCopy)), nil
+		}
+		curReq.ContentLength = int64(len(bodyCopy))
 	} else if curReq.Method == http.MethodGet || curReq.Method == http.MethodHead {
 		curReq.Body = nil
+		curReq.GetBody = nil
 		curReq.ContentLength = 0
 	} else {
 		curReq.Body = http.NoBody
+		curReq.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
 		curReq.ContentLength = 0
 	}
 	return curReq, curBody, mockResp, matches, nil
@@ -356,6 +362,8 @@ func buildStatusLine(code int, custom string) string {
 	return fmt.Sprintf("%d %s", code, text)
 }
 
+const maxRewriteBinaryBytes = 32 << 20
+
 func resolveReplaceBody(body model.RewriteReplaceBody) ([]byte, error) {
 	switch body.Type {
 	case model.RewriteBodyNone:
@@ -363,10 +371,36 @@ func resolveReplaceBody(body model.RewriteReplaceBody) ([]byte, error) {
 	case model.RewriteBodyText:
 		return []byte(body.Payload), nil
 	case model.RewriteBodyBinary:
-		if strings.TrimSpace(body.Payload) == "" {
+		p := strings.TrimSpace(body.Payload)
+		if p == "" {
 			return nil, nil
 		}
-		return os.ReadFile(body.Payload)
+		info, err := os.Lstat(p)
+		if err != nil {
+			return nil, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("rewrite body file must not be a symlink")
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("rewrite body file must be a regular file")
+		}
+		if info.Size() > maxRewriteBinaryBytes {
+			return nil, fmt.Errorf("rewrite body file exceeds %d bytes", maxRewriteBinaryBytes)
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		data, err := io.ReadAll(io.LimitReader(f, maxRewriteBinaryBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if int64(len(data)) > maxRewriteBinaryBytes {
+			return nil, fmt.Errorf("rewrite body file exceeds %d bytes", maxRewriteBinaryBytes)
+		}
+		return data, nil
 	default:
 		return []byte(body.Payload), nil
 	}

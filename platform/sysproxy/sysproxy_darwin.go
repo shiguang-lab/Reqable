@@ -10,7 +10,11 @@ import (
 	"sync"
 )
 
-type darwinManager struct{}
+type darwinManager struct {
+	mu          sync.Mutex
+	enabledHost string
+	enabledPort string
+}
 
 // NewManager creates a macOS system proxy manager backed by networksetup.
 func NewManager() Manager {
@@ -195,12 +199,23 @@ func (m *darwinManager) Enable(host string, port int) error {
 	wg.Wait()
 
 	if anyOK {
+		m.mu.Lock()
+		m.enabledHost = host
+		m.enabledPort = portStr
+		m.mu.Unlock()
 		return nil
 	}
 	return firstErr
 }
 
 func (m *darwinManager) Disable() error {
+	m.mu.Lock()
+	host := m.enabledHost
+	portStr := m.enabledPort
+	m.enabledHost = ""
+	m.enabledPort = ""
+	m.mu.Unlock()
+
 	services, err := listActiveServices()
 	if err != nil {
 		return err
@@ -215,6 +230,9 @@ func (m *darwinManager) Disable() error {
 			defer wg.Done()
 			for _, spec := range darwinProxySpecs {
 				if isServiceProxyDisabled(svc, spec.getFlag) {
+					continue
+				}
+				if host != "" && portStr != "" && !isServiceProxyMatching(svc, spec.getFlag, host, portStr) {
 					continue
 				}
 				sub := []string{spec.stateFlag, svc, "off"}

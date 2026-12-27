@@ -45,6 +45,14 @@ var sensitiveFields = map[string]struct{}{
 	"authtoken":           {},
 	"authvalue":           {},
 	"digestpass":          {},
+	"session_id":          {},
+	"sessionid":           {},
+	"sid":                 {},
+	"private_key":         {},
+	"privatekey":          {},
+	"access_key":          {},
+	"accesskey":           {},
+	"jwt":                 {},
 }
 
 var bodyKeys = map[string]struct{}{
@@ -245,7 +253,7 @@ func MaskBody(body string) string {
 			}
 		}
 	}
-	if strings.Contains(trimmed, "=") && !strings.Contains(trimmed, " ") {
+	if strings.Contains(trimmed, "=") && !strings.ContainsAny(trimmed, "\r\n") && (strings.Contains(trimmed, "&") || !strings.Contains(trimmed, " ")) {
 		values, err := url.ParseQuery(trimmed)
 		if err == nil && len(values) > 0 {
 			changed := false

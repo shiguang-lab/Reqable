@@ -150,6 +150,11 @@ func (s *Server) CallTool(ctx context.Context, name string, args json.RawMessage
 		if err := s.c.Entitlement.CheckMCPCall(name); err != nil {
 			return ErrorResult(err.Error())
 		}
+		if s.c.CloudService != nil && s.c.CloudService.RemoteQuotaEnabled() {
+			if err := s.c.CloudService.ConsumeRemoteMCPQuota(); err != nil {
+				return ErrorResult(err.Error())
+			}
+		}
 	}
 	if len(args) == 0 {
 		args = json.RawMessage("{}")

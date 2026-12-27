@@ -127,7 +127,7 @@ func (m *Manager) CheckMCPCall(toolName string) error {
 	if limit == UnlimitedQuota {
 		return nil
 	}
-	today := m.now().Format("2006-01-02")
+	today := m.now().UTC().Format("2006-01-02")
 	m.loadMCPQuotaLocked(today, limit)
 	if m.mcpDay != today {
 		m.mcpDay = today

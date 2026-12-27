@@ -11,6 +11,7 @@ import (
 
 func TestDeviceSetupAndCollabAuth(t *testing.T) {
 	prefs := model.DefaultPrefs()
+	prefs.LocalhostOnly = false
 	prefs.DeviceCollab = true
 	prefs.DeviceToken = "secret-device-token"
 	svc := NewDeviceService(nil, nil, &prefs, nil, nil)
@@ -53,6 +54,7 @@ func TestDeviceSetupAndCollabAuth(t *testing.T) {
 
 func TestDeviceCollabRequiresTokenOnEnable(t *testing.T) {
 	prefs := model.DefaultPrefs()
+	prefs.LocalhostOnly = false
 	svc := NewDeviceService(nil, nil, &prefs, nil, nil)
 	saved, err := svc.SetCollab(true)
 	if err != nil {

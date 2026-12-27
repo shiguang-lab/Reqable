@@ -384,7 +384,10 @@ func relayWSFrames(src *bufio.Reader, dst io.Writer, direction string, onFrame f
 			rawHeader = append(rawHeader, maskKey[:]...)
 		}
 
-		// Guard against absurd single-frame allocation
+		// Guard against absurd single-frame allocation / invalid RFC 6455 MSB lengths.
+		if length > (1<<63)-1 {
+			return
+		}
 		if length > 32*1024*1024 {
 			if _, err := dst.Write(rawHeader); err != nil {
 				return

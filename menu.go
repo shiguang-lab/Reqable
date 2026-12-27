@@ -288,7 +288,7 @@ func setupApplicationMenu(app *application.App, c *service.Container) {
 	addAction(proxyMenu, "proxy.socks", "Socks 代理")
 	proxyMenu.AddSeparator()
 	secondaryMenu := proxyMenu.AddSubmenu("二级代理")
-	addAction(secondaryMenu, "proxy.secondary.enable", "启用")
+	addCheckAction(secondaryMenu, "proxy.secondary.enable", "启用")
 	secondaryMenu.AddSeparator()
 	addAction(secondaryMenu, "proxy.secondary.add", "添加规则")
 	addAction(secondaryMenu, "proxy.secondary.manage", "管理规则")

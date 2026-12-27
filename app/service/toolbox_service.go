@@ -540,7 +540,13 @@ func aesGCM(op string, key, rawIV, data []byte) ([]byte, error) {
 		}
 	}
 	if op == "encrypt" {
+		if len(rawIV) > 0 {
+			return aead.Seal(nil, nonce, data, nil), nil
+		}
 		return aead.Seal(append([]byte(nil), nonce...), nonce, data, nil), nil
+	}
+	if len(rawIV) > 0 {
+		return aead.Open(nil, nonce, data, nil)
 	}
 	if len(data) < aead.NonceSize() {
 		return nil, fmt.Errorf("密文长度不足")
@@ -584,14 +590,18 @@ func encodeToolboxOutput(data []byte, encoding string) string {
 }
 
 func decodeToolboxInput(input, encoding string) ([]byte, error) {
-	value := strings.TrimSpace(input)
-	if strings.ToLower(strings.TrimSpace(encoding)) == "hex" {
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
+	case "raw":
+		return []byte(input), nil
+	case "hex":
+		return hex.DecodeString(strings.TrimSpace(input))
+	default:
+		value := strings.TrimSpace(input)
+		if decoded, err := base64.StdEncoding.DecodeString(value); err == nil {
+			return decoded, nil
+		}
 		return hex.DecodeString(value)
 	}
-	if decoded, err := base64.StdEncoding.DecodeString(value); err == nil {
-		return decoded, nil
-	}
-	return hex.DecodeString(value)
 }
 
 func encodeUnicodeEscapes(input string) string {

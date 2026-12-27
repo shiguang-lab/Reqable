@@ -20,7 +20,7 @@
    - 不对核心抓包、基础接口调试、常用拦截能力做“一刀切封死”，而是通过**每类规则少量配额（以 3 为基准）**开放完整体验，依靠**规则/集合上限、多设备数、自动化/压测/高阶协议**区分付费档位。
 2. **后端唯一真源**：
    - 所有功能开关与配额上限由 Go 后端统一判决与截断（Service + Engine + MCP + LocalAPI），前端仅消费只读状态用于展示配额进度与升级引导。
-   - 当前仓库已在 `storage/auth.go`、`app/service/auth_service.go` 与 `frontend/src/types/models.ts` 预留了 `AuthUser.roles` 与 `AuthUser.entitlements` 字段，后续可在此基础上接入签名 `license_token` 校验与 `app/entitlement` 策略模块。
+   - 签名 `license_token` 校验与策略判决已通过 `app/entitlement`、`storage/auth.go` 与 `app/service/auth_service.go` 落地。
 
 ---
 
@@ -37,7 +37,8 @@
 | **接口集合（Collections）** | `WorkspaceService`（`SavedRequest`） | **最多 3 个文件夹 / 30 个保存接口** | 无限制 | 无限制 |
 | **环境变量（Environments）** | `WorkspaceService`（`Environment`） | **最多 3 套环境 / 每套 15 个变量** | 无限制 | 无限制 |
 | **书签（Bookmarks）** | `CaptureService`（`BookmarkConfig`） | **最多 10 条** | 无限制 | 无限制 |
-| **调试历史保留** | `DebugSessionMeta` / `Prefs.HistoryRetentionDays` | **保留 14 天**（或最近 10 个会话） | **保留 30 天+** | **永久保留** |
+| **调试历史保留** | `DebugSessionMeta` / `Prefs.HistoryRetentionDays` | **保留 14 天** | **保留 30 天+** | **永久保留** |
+| **云同步（Cloud Sync）** | `CloudService`（`app/service/cloud_service.go`） | ❌ | ✅ **100 MB** | ✅ **更高额度** |
 | **HAR 导出条数** | `CaptureService.ExportHAR` | 单次最多 **20 条** | 无限制 | 无限制 |
 | **WebSocket 并发连接** | `rest_websocket.go` | 同时最多 **2 个** Tab | 无限制 | 无限制 |
 | **同时登录设备数** | `AuthService` | **1 台** | **6 台** | **10 台+** |

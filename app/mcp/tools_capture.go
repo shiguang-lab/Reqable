@@ -828,6 +828,9 @@ func (s *Server) handleRewriteCreate(_ context.Context, raw json.RawMessage) Too
 		IsEnabled: true,
 		Action:    in.Action,
 	}
+	if err := s.c.RewriteService.ValidateExternalRule(rule); err != nil {
+		return ErrorResult(err.Error())
+	}
 	cfg, err := s.c.RewriteService.SaveRule(rule)
 	if err != nil {
 		return ErrorResult(err.Error())
@@ -860,6 +863,9 @@ func (s *Server) handleRewriteUpdate(_ context.Context, raw json.RawMessage) Too
 	existing.Action = in.Action
 	if in.Wildcard != nil {
 		existing.Wildcard = *in.Wildcard
+	}
+	if err := s.c.RewriteService.ValidateExternalRule(existing); err != nil {
+		return ErrorResult(err.Error())
 	}
 	if _, err := s.c.RewriteService.SaveRule(existing); err != nil {
 		return ErrorResult(err.Error())

@@ -460,9 +460,7 @@ func matchSimpleWildcard(pattern, value string) bool {
 	if pattern == value {
 		return true
 	}
-	// Reuse URL matcher by treating host as path-like target.
-	return rules.MatchURL(pattern, value, true) ||
-		rules.MatchURL("*."+strings.TrimPrefix(pattern, "*."), value, true)
+	return rules.MatchURL(pattern, value, true)
 }
 
 func matchGatewayPort(spec, port string) bool {

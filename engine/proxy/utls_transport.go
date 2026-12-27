@@ -146,7 +146,25 @@ func newBrowserRoundTripper(getConfig func(host string) (*url.URL, *tls.Config))
 				host = req.URL.Hostname()
 			}
 			proxyURL, _ := rt.getConfig(host)
+			if proxyURL != nil && strings.EqualFold(proxyURL.Scheme, "socks5h") {
+				// DialContext handles socks5h remote DNS resolution directly.
+				return nil, nil
+			}
 			return proxyURL, nil
+		},
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, _, err := net.SplitHostPort(addr)
+			if err != nil {
+				host = addr
+			}
+			proxyURL, _ := rt.getConfig(host)
+			if proxyURL != nil && strings.EqualFold(proxyURL.Scheme, "socks5h") {
+				return dialTargetViaProxy(ctx, addr, proxyURL, false)
+			}
+			var d net.Dialer
+			d.Timeout = 15 * time.Second
+			d.KeepAlive = 30 * time.Second
+			return d.DialContext(ctx, network, addr)
 		},
 	}
 
@@ -295,6 +313,10 @@ func (rt *browserRoundTripper) RoundTrip(req *http.Request) (*http.Response, err
 }
 
 func (rt *browserRoundTripper) storeALPN(key, val string) {
+	if _, exists := rt.alpnCache.Load(key); exists {
+		rt.alpnCache.Store(key, val)
+		return
+	}
 	rt.cacheMu.Lock()
 	if rt.alpnCount >= 4096 {
 		rt.alpnCache.Range(func(k, _ any) bool {
@@ -309,6 +331,10 @@ func (rt *browserRoundTripper) storeALPN(key, val string) {
 }
 
 func (rt *browserRoundTripper) storeStdTLSFallback(key string, exp time.Time) {
+	if _, exists := rt.stdTLSFallbackCache.Load(key); exists {
+		rt.stdTLSFallbackCache.Store(key, exp)
+		return
+	}
 	rt.cacheMu.Lock()
 	if rt.fallbackCount >= 4096 {
 		now := time.Now()
@@ -855,6 +881,9 @@ func dialTargetViaProxy(ctx context.Context, targetAddr string, proxyURL *url.UR
 }
 
 func tunnelHTTPConnect(ctx context.Context, conn net.Conn, targetAddr string, user *url.Userinfo) (net.Conn, error) {
+	if strings.ContainsAny(targetAddr, "\r\n \t") {
+		return nil, fmt.Errorf("invalid CONNECT target %q", targetAddr)
+	}
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetDeadline(deadline)
 		defer func() { _ = conn.SetDeadline(time.Time{}) }()

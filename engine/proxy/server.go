@@ -903,6 +903,23 @@ func (s *Server) serveMITMTLS(clientConn net.Conn, targetHost, hostname, clientA
 	markDone()
 }
 
+const maxProxyBodyBytes = 64 << 20
+
+// readBoundedBody reads up to maxBytes from r, returning an error if exceeded.
+func readBoundedBody(r io.Reader, maxBytes int64) ([]byte, error) {
+	if r == nil {
+		return nil, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("body exceeds %d bytes limit", maxBytes)
+	}
+	return data, nil
+}
+
 func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request, defaultScheme string) {
 	reqURL := cloneURL(r.URL)
 	if reqURL.Scheme == "" {
@@ -937,8 +954,13 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request, defaultSc
 
 	var reqBodyBytes []byte
 	if r.Body != nil {
-		reqBodyBytes, _ = io.ReadAll(r.Body)
+		var rErr error
+		reqBodyBytes, rErr = readBoundedBody(r.Body, maxProxyBodyBytes)
 		_ = r.Body.Close()
+		if rErr != nil {
+			http.Error(w, "Request Entity Too Large", http.StatusRequestEntityTooLarge)
+			return
+		}
 	}
 
 	icCfg := model.DefaultInterceptionConfig()
@@ -1091,6 +1113,7 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request, defaultSc
 	// Request-stage Breakpoint pause
 	if mockResp == nil && s.intercept != nil {
 		if bpRule, matched := s.intercept.matchBreakpoint("request", outReq.Method, outReq.URL.String()); matched {
+			origReqBodyStr := string(reqBodyBytes)
 			rec.State = model.StatePaused
 			s.captureMgr.Upsert(rec)
 			res, _ := s.intercept.waitForBreakpoint(model.BreakpointHit{
@@ -1100,7 +1123,7 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request, defaultSc
 				Method:   outReq.Method,
 				URL:      outReq.URL.String(),
 				Headers:  headersToEntries(outReq.Header),
-				Body:     string(reqBodyBytes),
+				Body:     origReqBodyStr,
 			}, 5*time.Minute)
 			if res.Action == "abort" {
 				rec.State = model.StateAborted
@@ -1132,10 +1155,14 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request, defaultSc
 				nh.Del("Content-Length")
 				outReq.Header = nh
 			}
-			if res.Body != "" || len(reqBodyBytes) > 0 {
+			if res.Action != "timeout" && res.Body != origReqBodyStr {
 				reqBodyBytes = []byte(res.Body)
-				outReq.Body = io.NopCloser(bytes.NewReader(reqBodyBytes))
-				outReq.ContentLength = int64(len(reqBodyBytes))
+				bodyCopy := append([]byte(nil), reqBodyBytes...)
+				outReq.Body = io.NopCloser(bytes.NewReader(bodyCopy))
+				outReq.GetBody = func() (io.ReadCloser, error) {
+					return io.NopCloser(bytes.NewReader(bodyCopy)), nil
+				}
+				outReq.ContentLength = int64(len(bodyCopy))
 			}
 			rec.State = model.StateSending
 			rec.Method = outReq.Method
@@ -1400,7 +1427,7 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request, defaultSc
 		return
 	}
 
-	respBodyBytes, err := io.ReadAll(respBodyReader)
+	respBodyBytes, err := readBoundedBody(respBodyReader, maxProxyBodyBytes)
 	if err != nil {
 		rec.State = model.StateFailed
 		rec.ErrorMessage = err.Error()
@@ -1416,10 +1443,12 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request, defaultSc
 
 	// Apply Response Rewrite rules (ModifyResponse)
 	if s.rewriteEng != nil {
-		if resp.Header.Get("Content-Encoding") != "" && hasModifyBodyRule(s.rewriteEng, outReq) {
-			// Decompress before text body rewrite and remove stale encoding header
-			respBodyBytes = decompressBody(respBodyBytes, resp.Header.Get("Content-Encoding"))
-			resp.Header.Del("Content-Encoding")
+		if ce := resp.Header.Get("Content-Encoding"); ce != "" && hasModifyBodyRule(s.rewriteEng, outReq) {
+			// Decompress with full cap before text body rewrite; only strip Content-Encoding if decompression succeeded.
+			if decompressed, ok := decompressBodyFull(respBodyBytes, ce); ok {
+				respBodyBytes = decompressed
+				resp.Header.Del("Content-Encoding")
+			}
 		}
 		rewrittenResp, rewrittenRespBody, respMatches, rErr := s.rewriteEng.ApplyResponse(outReq, resp, respBodyBytes)
 		if rErr == nil {
@@ -1433,7 +1462,9 @@ func (s *Server) handleRequest(w http.ResponseWriter, r *http.Request, defaultSc
 
 	respScriptInput := respBodyBytes
 	if ce := resp.Header.Get("Content-Encoding"); ce != "" {
-		respScriptInput = decompressBody(respBodyBytes, ce)
+		if decompressed, ok := decompressBodyFull(respBodyBytes, ce); ok {
+			respScriptInput = decompressed
+		}
 	}
 	respScriptRes := s.applyResponseScriptsDetailed(outReq, resp, respScriptInput)
 	if len(respScriptRes.Logs) > 0 {

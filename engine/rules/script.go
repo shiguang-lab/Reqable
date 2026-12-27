@@ -3,6 +3,7 @@ package rules
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -19,8 +21,6 @@ import (
 
 	"github.com/askable/askable/engine/model"
 )
-
-const scriptResultMarker = "__ASKABLE_RESULT__"
 
 // pythonExecutable is the interpreter used by ApplyScripts (set via SetPythonExecutable).
 var (
@@ -844,22 +844,32 @@ if _disp is not None:
 if context._short_circuit is not None:
     ctx['shortCircuit'] = context._short_circuit
 ctx.pop('store', None)
-print('` + scriptResultMarker + `' + json.dumps(ctx, ensure_ascii=False))
 `
+	var nonceBuf [16]byte
+	if _, err := rand.Read(nonceBuf[:]); err != nil {
+		return ctx, nil, fmt.Errorf("generate script marker: %w", err)
+	}
+	resultMarker := "__ASKABLE_RESULT_" + hex.EncodeToString(nonceBuf[:]) + "__"
 
-	program := preamble + "\n" + cleanedCode + "\n" + epilogue
+	program := preamble + "\n" + cleanedCode + "\n" + epilogue + "\nprint('" + resultMarker + "' + json.dumps(ctx, ensure_ascii=False))\n"
 
 	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, ResolvePythonExecutable(), "-c", program)
+	cmd := exec.CommandContext(cctx, ResolvePythonExecutable(), "-I", "-c", program)
 	cmd.Stdin = bytes.NewReader(payload)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	if sandboxDir, mkErr := os.MkdirTemp("", "askable-script-*"); mkErr == nil {
+		defer os.RemoveAll(sandboxDir)
+		cmd.Dir = sandboxDir
+	}
+	cmd.Env = minimalScriptEnv()
+	stdout := &boundedBuffer{max: 4 << 20}
+	stderr := &boundedBuffer{max: 512 << 10}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
 		var logs []string
 		for _, line := range strings.Split(stdout.String(), "\n") {
-			if strings.TrimSpace(line) != "" && !strings.HasPrefix(strings.TrimSpace(line), scriptResultMarker) {
+			if strings.TrimSpace(line) != "" && !strings.HasPrefix(strings.TrimSpace(line), resultMarker) {
 				logs = append(logs, line)
 			}
 		}
@@ -874,7 +884,7 @@ print('` + scriptResultMarker + `' + json.dumps(ctx, ensure_ascii=False))
 	lines := strings.Split(stdout.String(), "\n")
 	markerIdx := -1
 	for i := len(lines) - 1; i >= 0; i-- {
-		if strings.HasPrefix(strings.TrimSpace(lines[i]), scriptResultMarker) {
+		if strings.HasPrefix(strings.TrimSpace(lines[i]), resultMarker) {
 			markerIdx = i
 			break
 		}
@@ -894,7 +904,7 @@ print('` + scriptResultMarker + `' + json.dumps(ctx, ensure_ascii=False))
 	if markerIdx >= 0 {
 		trimmed := strings.TrimSpace(lines[markerIdx])
 		var next scriptContext
-		if err := json.Unmarshal([]byte(strings.TrimPrefix(trimmed, scriptResultMarker)), &next); err != nil {
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(trimmed, resultMarker)), &next); err != nil {
 			return ctx, logs, fmt.Errorf("invalid script result: %w", err)
 		}
 		if next.Headers == nil {
@@ -973,4 +983,36 @@ func ApplyRestScriptLogs(stage string, req *http.Request, resp *http.Response, b
 		return res.Body, res.Logs, nil
 	}
 	return body, res.Logs, nil
+}
+
+type boundedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	remaining := b.max - b.buf.Len()
+	if remaining <= 0 {
+		return len(p), nil
+	}
+	if len(p) > remaining {
+		p = p[:remaining]
+	}
+	_, _ = b.buf.Write(p)
+	return len(p), nil
+}
+
+func (b *boundedBuffer) String() string {
+	return b.buf.String()
+}
+
+func minimalScriptEnv() []string {
+	allow := []string{"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "WINDIR"}
+	out := make([]string, 0, len(allow))
+	for _, k := range allow {
+		if v, ok := os.LookupEnv(k); ok && v != "" {
+			out = append(out, k+"="+v)
+		}
+	}
+	return out
 }

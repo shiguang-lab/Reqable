@@ -174,7 +174,7 @@ export const WebSocketView: React.FC<{ tab: RestTabState }> = ({ tab }) => {
     const prev = useAppStore.getState().tabs.find((t) => t.id === tab.id);
     const list =
       prev && prev.kind === 'rest' && Array.isArray(prev.wsMessages) ? prev.wsMessages : [];
-    updateRestTab(tab.id, { wsMessages: [...list, next] });
+    updateRestTab(tab.id, { wsMessages: [...list, next].slice(-2000) });
   };
 
   const handleSave = async () => {

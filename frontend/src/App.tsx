@@ -393,7 +393,7 @@ export function App() {
             useAppStore.getState().setUpdateModalOpen(true);
             const info = await api.checkUpdate();
             let status = await api.getUpdateStatus();
-            if (info.updateAvailable === 'true' && status.phase !== 'downloaded' && status.phase !== 'downloading') {
+            if (info.updateAvailable && status.phase !== 'downloaded' && status.phase !== 'downloading') {
               status = await api.downloadUpdate();
             }
             useAppStore.getState().applyUpdateStatus({ ...status, prompt: true });
@@ -721,7 +721,14 @@ export function App() {
             break;
           case 'proxy.secondary.enable': {
             const current = st.prefs.secondaryProxyUrl || '';
-            const next = current ? '' : window.prompt('二级代理地址（http://host:port 或 socks5://host:port）')?.trim() || '';
+            if (current) {
+              await st.setSecondaryProxy('');
+              break;
+            }
+            const entered = window.prompt('二级代理地址（http://host:port 或 socks5://host:port）');
+            if (entered === null) break;
+            const next = entered.trim();
+            if (!next) break;
             await st.setSecondaryProxy(next);
             break;
           }
@@ -781,23 +788,23 @@ export function App() {
               '1. 抓包调试：点击右上角「启动」代理后，可配置系统代理、浏览器或手机端安装 CA 证书。',
               '2. 规则拦截：支持 SSL Proxying、Rewrite 重写、Breakpoint 断点、Mirror 镜像、Gateway 网关与 Python 脚本。',
               '3. 接口测试：支持 REST、WebSocket、gRPC、Raw HTTP 多标签调试与环境/集合管理。',
-              '4. 快捷操作：Cmd+K 打开命令面板，Cmd+? 查看全部键盘快捷键。',
+              '4. 快捷操作：Cmd+K 打开命令面板，在命令面板或「帮助 → 快捷键」查看全部键盘快捷键。',
             ]);
             break;
           case 'help.website':
-            await api.openExternalURL('https://askable.com');
+            await api.openExternalURL('https://shiguanglab.com/projects/askable');
             break;
           case 'help.github':
-            await api.openExternalURL('https://github.com/askable/askable');
+            await api.openExternalURL('https://github.com/shiguang-lab/Reqable');
             break;
           case 'help.feedback':
-            await api.openExternalURL('https://github.com/askable/askable/issues');
+            await api.openExternalURL('https://github.com/shiguang-lab/Reqable/issues');
             break;
           case 'help.terms':
-            await api.openExternalURL('https://askable.com/terms');
+            await api.openExternalURL('https://shiguanglab.com/terms');
             break;
           case 'help.changelog':
-            await api.openExternalURL('https://askable.com/docs/changelogs/macos');
+            await api.openExternalURL('https://github.com/shiguang-lab/Reqable/releases');
             break;
           case 'help.recovery': {
             const count = await api.recoverSession();
@@ -2280,7 +2287,7 @@ export function App() {
                             )}
                             {(tab.kind === 'capture' || tab.kind === 'session' || tab.kind === 'favorites') && (
                               <ContextMenuItem
-                                onSelect={() => void (tab.kind === 'favorites' ? clearFavorites() : clearTraffic())}
+                                onSelect={() => void (tab.kind === 'favorites' ? clearFavorites() : clearTraffic(tab.id))}
                               >
                                 <Trash2 size={ICON_SM} />
                                 <Box component="span" sx={{ flex: '1 1 0%' }}>清除</Box>

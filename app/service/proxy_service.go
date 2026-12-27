@@ -103,7 +103,7 @@ func (s *ProxyService) buildStatusLocked() ProxyStatus {
 		rec, rew = s.getExtras()
 	}
 	displayHost := s.displayHostLocked()
-	port := s.prefs.ProxyPort
+	port := readPrefsSnapshot(s.prefs).ProxyPort
 	// Prefer the user-facing host for toast/copy. The raw bind addr is often
 	// 127.0.0.1 even when we advertise a LAN IP for phones / adb reverse.
 	if s.proxySrv.IsRunning() {
@@ -129,7 +129,7 @@ func (s *ProxyService) buildStatusLocked() ProxyStatus {
 }
 
 func (s *ProxyService) bindHostLocked() string {
-	if s.prefs != nil && s.prefs.LocalhostOnly {
+	if readPrefsSnapshot(s.prefs).LocalhostOnly {
 		return "127.0.0.1"
 	}
 	// Bind all IPv4 interfaces so both local system proxy (127.0.0.1)
@@ -139,7 +139,11 @@ func (s *ProxyService) bindHostLocked() string {
 }
 
 func (s *ProxyService) displayHostLocked() string {
-	h := strings.TrimSpace(s.prefs.ProxyHost)
+	p := readPrefsSnapshot(s.prefs)
+	if p.LocalhostOnly {
+		return "127.0.0.1"
+	}
+	h := strings.TrimSpace(p.ProxyHost)
 	// Never surface loopback in the status capsule when a LAN IP exists.
 	if h == "" || h == "127.0.0.1" || h == "0.0.0.0" {
 		if ip := detectLANIPv4(); ip != "" {
@@ -210,8 +214,8 @@ func (s *ProxyService) SetDisplayHost(host string) (ProxyStatus, error) {
 	}
 
 	s.mu.Lock()
-	s.prefs.ProxyHost = host
-	_ = s.store.SavePrefs(*s.prefs)
+	snap := mutatePrefs(s.prefs, func(p *model.AppPrefs) { p.ProxyHost = host })
+	_ = s.store.SavePrefs(snap)
 	st := s.buildStatusLocked()
 	s.mu.Unlock()
 
@@ -256,19 +260,17 @@ func detectLANIPv4() string {
 
 // Start starts the MITM proxy listener and auto-enables system proxy when configured.
 func (s *ProxyService) Start() (ProxyStatus, error) {
-	s.mu.Lock()
-	port := s.prefs.ProxyPort
-	s.mu.Unlock()
+	port := readPrefsSnapshot(s.prefs).ProxyPort
 
 	if err := s.startListen(port); err != nil {
 		return s.GetStatus(), formatListenError(port, err)
 	}
 
 	s.mu.Lock()
-	s.prefs.ProxyEnabled = true
-	_ = s.store.SavePrefs(*s.prefs)
-	if (s.prefs.AutoSystemProxy || s.prefs.OverrideSystemProxy) && s.sysProxy != nil {
-		if err := s.sysProxy.Enable(s.sysProxyHostLocked(), s.prefs.ProxyPort); err == nil {
+	snap := mutatePrefs(s.prefs, func(p *model.AppPrefs) { p.ProxyEnabled = true })
+	_ = s.store.SavePrefs(snap)
+	if (snap.AutoSystemProxy || snap.OverrideSystemProxy) && s.sysProxy != nil {
+		if err := s.sysProxy.Enable(s.sysProxyHostLocked(), snap.ProxyPort); err == nil {
 			s.sysProxyActive = true
 		}
 	}
@@ -286,8 +288,8 @@ func (s *ProxyService) Stop() (ProxyStatus, error) {
 		_ = s.sysProxy.Disable()
 		s.sysProxyActive = false
 	}
-	s.prefs.ProxyEnabled = false
-	_ = s.store.SavePrefs(*s.prefs)
+	snap := mutatePrefs(s.prefs, func(p *model.AppPrefs) { p.ProxyEnabled = false })
+	_ = s.store.SavePrefs(snap)
 	s.mu.Unlock()
 
 	err := s.proxySrv.Stop()
@@ -299,18 +301,11 @@ func (s *ProxyService) Stop() (ProxyStatus, error) {
 
 // applyReverseProxies starts enabled reverse-proxy listeners.
 func (s *ProxyService) applyReverseProxies() []proxy.ReverseProxyStatus {
-	s.mu.Lock()
-	enabled := s.prefs != nil && s.prefs.ReverseProxyEnabled
-	rules := []model.ReverseProxyRule{}
-	if s.prefs != nil {
-		rules = append(rules, s.prefs.ReverseProxies...)
-	}
+	p := readPrefsSnapshot(s.prefs)
+	enabled := p.ReverseProxyEnabled
+	rules := append([]model.ReverseProxyRule(nil), p.ReverseProxies...)
 	bindHost := s.bindHostLocked()
-	proxyPort := 0
-	if s.prefs != nil {
-		proxyPort = s.prefs.ProxyPort
-	}
-	s.mu.Unlock()
+	proxyPort := p.ProxyPort
 	filtered := make([]model.ReverseProxyRule, 0, len(rules))
 	for _, rule := range rules {
 		if rule.ListenPort == proxyPort {
@@ -326,26 +321,23 @@ func (s *ProxyService) applyReverseProxies() []proxy.ReverseProxyStatus {
 
 // GetReverseProxies returns saved reverse-proxy rules.
 func (s *ProxyService) GetReverseProxies() []model.ReverseProxyRule {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.prefs == nil || s.prefs.ReverseProxies == nil {
+	p := readPrefsSnapshot(s.prefs)
+	if p.ReverseProxies == nil {
 		return []model.ReverseProxyRule{}
 	}
-	out := make([]model.ReverseProxyRule, len(s.prefs.ReverseProxies))
-	copy(out, s.prefs.ReverseProxies)
-	return out
+	return append([]model.ReverseProxyRule{}, p.ReverseProxies...)
 }
 
 // SetReverseProxyEnabled turns reverse-proxy listeners on or off.
 func (s *ProxyService) SetReverseProxyEnabled(enabled bool) ([]proxy.ReverseProxyStatus, error) {
+	snap := mutatePrefs(s.prefs, func(p *model.AppPrefs) { p.ReverseProxyEnabled = enabled })
 	s.mu.Lock()
-	s.prefs.ReverseProxyEnabled = enabled
 	if s.store != nil {
-		_ = s.store.SavePrefs(*s.prefs)
+		_ = s.store.SavePrefs(snap)
 	}
 	s.mu.Unlock()
 	if s.bus != nil {
-		s.bus.Emit("prefs:updated", s.prefsSnapshot())
+		s.bus.Emit("prefs:updated", snap)
 	}
 	return s.applyReverseProxies(), nil
 }
@@ -368,32 +360,39 @@ func (s *ProxyService) SaveReverseProxy(rule model.ReverseProxyRule) ([]model.Re
 		rule.ID = fmt.Sprintf("rp-%d", timeNowMilli())
 	}
 	s.mu.Lock()
-	if s.prefs.ProxyPort == rule.ListenPort {
+	var conflictMsg string
+	snap := mutatePrefs(s.prefs, func(p *model.AppPrefs) {
+		if p.ProxyPort == rule.ListenPort {
+			conflictMsg = "反向代理端口不能与抓包代理端口相同"
+			return
+		}
+		replaced := false
+		for i := range p.ReverseProxies {
+			if p.ReverseProxies[i].ID == rule.ID {
+				p.ReverseProxies[i] = rule
+				replaced = true
+				break
+			}
+			if p.ReverseProxies[i].ListenPort == rule.ListenPort {
+				conflictMsg = fmt.Sprintf("端口 %d 已被其他反向代理使用", rule.ListenPort)
+				return
+			}
+		}
+		if !replaced {
+			p.ReverseProxies = append(p.ReverseProxies, rule)
+		}
+	})
+	if conflictMsg != "" {
 		s.mu.Unlock()
-		return s.GetReverseProxies(), fmt.Errorf("反向代理端口不能与抓包代理端口相同")
-	}
-	replaced := false
-	for i := range s.prefs.ReverseProxies {
-		if s.prefs.ReverseProxies[i].ID == rule.ID {
-			s.prefs.ReverseProxies[i] = rule
-			replaced = true
-			break
-		}
-		if s.prefs.ReverseProxies[i].ListenPort == rule.ListenPort {
-			s.mu.Unlock()
-			return s.GetReverseProxies(), fmt.Errorf("端口 %d 已被其他反向代理使用", rule.ListenPort)
-		}
-	}
-	if !replaced {
-		s.prefs.ReverseProxies = append(s.prefs.ReverseProxies, rule)
+		return s.GetReverseProxies(), fmt.Errorf("%s", conflictMsg)
 	}
 	if s.store != nil {
-		_ = s.store.SavePrefs(*s.prefs)
+		_ = s.store.SavePrefs(snap)
 	}
-	out := append([]model.ReverseProxyRule{}, s.prefs.ReverseProxies...)
+	out := append([]model.ReverseProxyRule{}, snap.ReverseProxies...)
 	s.mu.Unlock()
 	if s.bus != nil {
-		s.bus.Emit("prefs:updated", s.prefsSnapshot())
+		s.bus.Emit("prefs:updated", snap)
 	}
 	s.applyReverseProxies()
 	return out, nil
@@ -402,20 +401,22 @@ func (s *ProxyService) SaveReverseProxy(rule model.ReverseProxyRule) ([]model.Re
 // DeleteReverseProxy removes one reverse-proxy rule.
 func (s *ProxyService) DeleteReverseProxy(id string) []model.ReverseProxyRule {
 	s.mu.Lock()
-	kept := make([]model.ReverseProxyRule, 0, len(s.prefs.ReverseProxies))
-	for _, rule := range s.prefs.ReverseProxies {
-		if rule.ID != id {
-			kept = append(kept, rule)
+	snap := mutatePrefs(s.prefs, func(p *model.AppPrefs) {
+		kept := make([]model.ReverseProxyRule, 0, len(p.ReverseProxies))
+		for _, rule := range p.ReverseProxies {
+			if rule.ID != id {
+				kept = append(kept, rule)
+			}
 		}
-	}
-	s.prefs.ReverseProxies = kept
+		p.ReverseProxies = kept
+	})
 	if s.store != nil {
-		_ = s.store.SavePrefs(*s.prefs)
+		_ = s.store.SavePrefs(snap)
 	}
-	out := append([]model.ReverseProxyRule{}, s.prefs.ReverseProxies...)
+	out := append([]model.ReverseProxyRule{}, snap.ReverseProxies...)
 	s.mu.Unlock()
 	if s.bus != nil {
-		s.bus.Emit("prefs:updated", s.prefsSnapshot())
+		s.bus.Emit("prefs:updated", snap)
 	}
 	s.applyReverseProxies()
 	return out
@@ -427,12 +428,7 @@ func (s *ProxyService) ListReverseProxyStatus() []proxy.ReverseProxyStatus {
 }
 
 func (s *ProxyService) prefsSnapshot() model.AppPrefs {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.prefs == nil {
-		return model.AppPrefs{}
-	}
-	return *s.prefs
+	return readPrefsSnapshot(s.prefs)
 }
 
 func timeNowMilli() int64 {
@@ -444,21 +440,29 @@ func (s *ProxyService) SetPort(port int) (ProxyStatus, error) {
 	if port < 1 || port > 65535 {
 		return s.GetStatus(), fmt.Errorf("invalid port: %d", port)
 	}
+	oldPort := readPrefsSnapshot(s.prefs).ProxyPort
 	s.mu.Lock()
 	wasRunning := s.proxySrv.IsRunning()
-	s.prefs.ProxyPort = port
-	_ = s.store.SavePrefs(*s.prefs)
 	s.mu.Unlock()
 
-	if wasRunning {
+	if wasRunning && port != oldPort {
 		_ = s.proxySrv.Stop()
 		if err := s.startListen(port); err != nil {
+			// Restore previous listener so proxy is not left dead on bind failure.
+			_ = s.startListen(oldPort)
 			return s.GetStatus(), formatListenError(port, err)
 		}
 		s.mu.Lock()
+		snap := mutatePrefs(s.prefs, func(p *model.AppPrefs) { p.ProxyPort = port })
+		_ = s.store.SavePrefs(snap)
 		if s.sysProxyActive && s.sysProxy != nil {
-			_ = s.sysProxy.Enable(s.sysProxyHostLocked(), s.prefs.ProxyPort)
+			_ = s.sysProxy.Enable(s.sysProxyHostLocked(), port)
 		}
+		s.mu.Unlock()
+	} else {
+		s.mu.Lock()
+		snap := mutatePrefs(s.prefs, func(p *model.AppPrefs) { p.ProxyPort = port })
+		_ = s.store.SavePrefs(snap)
 		s.mu.Unlock()
 	}
 
@@ -484,18 +488,21 @@ func (s *ProxyService) SetOverrideSystemProxy(enabled bool) (ProxyStatus, error)
 	var err error
 	if s.sysProxy != nil {
 		if enabled {
-			err = s.sysProxy.Enable(s.sysProxyHostLocked(), s.prefs.ProxyPort)
+			err = s.sysProxy.Enable(s.sysProxyHostLocked(), readPrefsSnapshot(s.prefs).ProxyPort)
 		} else {
 			err = s.sysProxy.Disable()
 		}
 	}
 	if err == nil {
 		s.sysProxyActive = enabled
-		if s.proxySrv.IsRunning() {
-			s.prefs.AutoSystemProxy = enabled
-		}
-		s.prefs.OverrideSystemProxy = enabled
-		_ = s.store.SavePrefs(*s.prefs)
+		running := s.proxySrv.IsRunning()
+		snap := mutatePrefs(s.prefs, func(p *model.AppPrefs) {
+			if running {
+				p.AutoSystemProxy = enabled
+			}
+			p.OverrideSystemProxy = enabled
+		})
+		_ = s.store.SavePrefs(snap)
 	}
 	st := s.buildStatusLocked()
 	s.mu.Unlock()
@@ -509,9 +516,9 @@ func (s *ProxyService) SetSSLBypassHosts(hosts []string) (ProxyStatus, error) {
 		hosts = []string{}
 	}
 	s.mu.Lock()
-	s.prefs.SSLBypassHosts = hosts
+	snap := mutatePrefs(s.prefs, func(p *model.AppPrefs) { p.SSLBypassHosts = hosts })
 	if s.store != nil {
-		if err := s.store.SavePrefs(*s.prefs); err != nil {
+		if err := s.store.SavePrefs(snap); err != nil {
 			s.mu.Unlock()
 			return s.GetStatus(), err
 		}
@@ -664,29 +671,26 @@ func (s *ProxyService) SetSecondaryProxy(rawURL string) (ProxyStatus, error) {
 		return s.GetStatus(), err
 	}
 	s.mu.Lock()
-	s.prefs.SecondaryProxyURL = strings.TrimSpace(rawURL)
+	snap := mutatePrefs(s.prefs, func(p *model.AppPrefs) { p.SecondaryProxyURL = strings.TrimSpace(rawURL) })
 	if s.store != nil {
-		_ = s.store.SavePrefs(*s.prefs)
+		_ = s.store.SavePrefs(snap)
 	}
 	st := s.buildStatusLocked()
 	s.mu.Unlock()
 	if s.bus != nil {
 		s.bus.Emit("proxy:state", st)
-		s.bus.Emit("prefs:updated", s.prefsSnapshot())
+		s.bus.Emit("prefs:updated", snap)
 	}
 	return st, nil
 }
 
 // GetSecondaryProxyRules returns saved host-specific secondary proxy rules.
 func (s *ProxyService) GetSecondaryProxyRules() []model.SecondaryProxyRule {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.prefs == nil || s.prefs.SecondaryProxyRules == nil {
+	p := readPrefsSnapshot(s.prefs)
+	if p.SecondaryProxyRules == nil {
 		return []model.SecondaryProxyRule{}
 	}
-	out := make([]model.SecondaryProxyRule, len(s.prefs.SecondaryProxyRules))
-	copy(out, s.prefs.SecondaryProxyRules)
-	return out
+	return append([]model.SecondaryProxyRule{}, p.SecondaryProxyRules...)
 }
 
 // SetSecondaryProxyRules validates, persists, and applies host-specific upstream proxies.
@@ -732,13 +736,13 @@ func (s *ProxyService) SetSecondaryProxyRules(rules []model.SecondaryProxyRule) 
 		return s.GetSecondaryProxyRules(), err
 	}
 	s.mu.Lock()
-	s.prefs.SecondaryProxyRules = normalized
+	snap := mutatePrefs(s.prefs, func(p *model.AppPrefs) { p.SecondaryProxyRules = normalized })
 	if s.store != nil {
-		_ = s.store.SavePrefs(*s.prefs)
+		_ = s.store.SavePrefs(snap)
 	}
 	s.mu.Unlock()
 	if s.bus != nil {
-		s.bus.Emit("prefs:updated", s.prefsSnapshot())
+		s.bus.Emit("prefs:updated", snap)
 	}
 	return normalized, nil
 }
@@ -771,13 +775,10 @@ func (s *ProxyService) checkSecondaryProxy(rawURL string) error {
 
 // ReapplySecondaryProxy applies the saved upstream proxy only when the current plan allows it.
 func (s *ProxyService) ReapplySecondaryProxy() {
+	p := readPrefsSnapshot(s.prefs)
+	raw := p.SecondaryProxyURL
+	rules := append([]model.SecondaryProxyRule(nil), p.SecondaryProxyRules...)
 	s.mu.Lock()
-	raw := ""
-	var rules []model.SecondaryProxyRule
-	if s.prefs != nil {
-		raw = s.prefs.SecondaryProxyURL
-		rules = append(rules, s.prefs.SecondaryProxyRules...)
-	}
 	ent := s.entitlement
 	s.mu.Unlock()
 	if err := s.checkSecondaryProxy(raw); err != nil {

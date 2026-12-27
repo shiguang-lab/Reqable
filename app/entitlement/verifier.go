@@ -283,6 +283,22 @@ func audienceMatches(raw any, allowed ...string) bool {
 	return false
 }
 
+// ObserveServerTime advances the local monotonic entitlement clock from an authoritative server timestamp.
+func (v *Verifier) ObserveServerTime(serverUnix int64) {
+	if v == nil || serverUnix <= 0 || v.dataDir == "" {
+		return
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	clockPath := filepath.Join(v.dataDir, ".entitlement_clock")
+	if data, err := os.ReadFile(clockPath); err == nil {
+		if lastUnix, ok := v.parseSignedTimestamp(string(data)); ok && serverUnix <= lastUnix {
+			return
+		}
+	}
+	_ = os.WriteFile(clockPath, []byte(v.formatSignedTimestamp(serverUnix)), 0o600)
+}
+
 // checkAndAdvanceClock detects system clock rollback against an HMAC-protected timestamp file.
 func (v *Verifier) checkAndAdvanceClock(nowUnix int64) error {
 	if v.dataDir == "" {

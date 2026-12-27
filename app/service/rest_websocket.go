@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -44,6 +45,8 @@ type RestWSSendInput struct {
 }
 
 type restWSConn struct {
+	mu        sync.Mutex
+	ctx       context.Context
 	conn      *websocket.Conn
 	cancel    context.CancelFunc
 	captureID string
@@ -84,12 +87,13 @@ func (s *RestService) ConnectWS(input RestWSConnectInput) RestWSResult {
 
 	proxyMode := strings.ToLower(strings.TrimSpace(input.ProxyMode))
 	if proxyMode == "" {
+		if input.FollowDebug {
+			proxyMode = "debug"
+		} else {
+			proxyMode = "none"
+		}
+	} else if !input.FollowDebug && proxyMode == "debug" {
 		proxyMode = "none"
-	}
-	if !input.FollowDebug {
-		proxyMode = "none"
-	} else if proxyMode == "" || proxyMode == "none" {
-		proxyMode = "debug"
 	}
 	viaDebugProxy := proxyMode == "debug" &&
 		s.proxySrv != nil && s.proxySrv.IsRunning() && s.proxySrv.Addr() != ""
@@ -139,7 +143,7 @@ func (s *RestService) ConnectWS(input RestWSConnectInput) RestWSResult {
 	}
 	conn.SetReadLimit(16 << 20)
 
-	session := &restWSConn{conn: conn, cancel: cancel, start: start}
+	session := &restWSConn{ctx: ctx, conn: conn, cancel: cancel, start: start}
 	if !viaDebugProxy {
 		session.captureID = s.injectWSCaptureOpen(rawURL, reqHeaders, start)
 	}
@@ -209,19 +213,26 @@ func (s *RestService) SendWS(input RestWSSendInput) RestWSResult {
 	case "binary":
 		isBin = true
 		msgType = websocket.MessageBinary
-		cleaned := strings.Map(func(r rune) rune {
-			if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F') {
-				return r
+		raw := strings.TrimSpace(input.Payload)
+		var cleaned strings.Builder
+		for _, r := range raw {
+			if r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == ':' || r == '-' {
+				continue
 			}
-			return -1
-		}, input.Payload)
-		if cleaned == "" {
+			if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F') {
+				cleaned.WriteRune(r)
+				continue
+			}
+			return RestWSResult{Error: fmt.Sprintf("无效的 hex 字符: %q", r)}
+		}
+		hexStr := cleaned.String()
+		if hexStr == "" {
 			return RestWSResult{Error: "二进制内容为空（需要 hex）"}
 		}
-		if len(cleaned)%2 == 1 {
-			cleaned = "0" + cleaned
+		if len(hexStr)%2 == 1 {
+			hexStr = "0" + hexStr
 		}
-		decoded, err := hex.DecodeString(cleaned)
+		decoded, err := hex.DecodeString(hexStr)
 		if err != nil {
 			return RestWSResult{Error: "无效的 hex: " + err.Error()}
 		}
@@ -284,6 +295,8 @@ func (s *RestService) pingWSLoop(tabID string, session *restWSConn, every time.D
 	defer ticker.Stop()
 	for {
 		select {
+		case <-session.ctx.Done():
+			return
 		case <-ticker.C:
 			s.wsMu.Lock()
 			cur := s.wsConns[tabID]
@@ -465,7 +478,12 @@ func (s *RestService) injectWSCaptureFailed(rawURL string, headers []model.Heade
 }
 
 func (s *RestService) appendWSCaptureFrame(session *restWSConn, direction string, isBin bool, payload []byte, display string) {
-	if session == nil || session.captureID == "" || s.capMgr == nil {
+	if session == nil || s.capMgr == nil {
+		return
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.captureID == "" {
 		return
 	}
 	rec, ok := s.capMgr.GetByID(session.captureID)
@@ -509,7 +527,12 @@ func (s *RestService) appendWSCaptureFrame(session *restWSConn, direction string
 }
 
 func (s *RestService) finalizeWSCapture(session *restWSConn, errMsg string) {
-	if session == nil || session.captureID == "" || s.capMgr == nil {
+	if session == nil || s.capMgr == nil {
+		return
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.captureID == "" {
 		return
 	}
 	captureID := session.captureID

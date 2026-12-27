@@ -46,6 +46,10 @@ func (a *LocalAPI) Serve(w http.ResponseWriter, r *http.Request) bool {
 		writeAPIError(w, http.StatusForbidden, "local API is limited to loopback clients")
 		return true
 	}
+	if !allowLocalAPICSRF(r) {
+		writeAPIError(w, http.StatusForbidden, "cross-origin browser requests are rejected")
+		return true
+	}
 	if a.Entitlement != nil {
 		if err := a.Entitlement.RequireFeature(entitlement.FeatureLocalAPI); err != nil {
 			writeAPIError(w, http.StatusForbidden, err.Error())
@@ -163,6 +167,10 @@ func (a *LocalAPI) handleCreate(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "Rewrite name and url are required")
 		return
 	}
+	if err := a.Rewrite.ValidateExternalRule(rule); err != nil {
+		writeAPIError(w, http.StatusForbidden, err.Error())
+		return
+	}
 	rule.ID = ""
 	if _, ok := raw["wildcard"]; !ok {
 		rule.Wildcard = true
@@ -200,6 +208,10 @@ func (a *LocalAPI) handleUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(rule.URL) == "" {
 		writeAPIError(w, http.StatusBadRequest, "Rewrite url is required")
+		return
+	}
+	if err := a.Rewrite.ValidateExternalRule(rule); err != nil {
+		writeAPIError(w, http.StatusForbidden, err.Error())
 		return
 	}
 	if _, err := a.Rewrite.SaveRule(rule); err != nil {
@@ -333,6 +345,47 @@ func findNewestFolder(folders []model.RewriteFolder, name string) model.RewriteF
 		return folders[len(folders)-1]
 	}
 	return best
+}
+
+func isLoopbackHostHeader(rawHost string) bool {
+	host := strings.TrimSpace(rawHost)
+	if host == "" {
+		return true
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func allowLocalAPICSRF(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if !isLoopbackHostHeader(r.Host) {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("Origin")) != "" {
+		return false
+	}
+	if secFetch := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); secFetch != "" && secFetch != "none" && secFetch != "same-origin" {
+		return false
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+		if i := strings.IndexByte(ct, ';'); i >= 0 {
+			ct = strings.TrimSpace(ct[:i])
+		}
+		if ct == "text/plain" || ct == "application/x-www-form-urlencoded" || ct == "multipart/form-data" {
+			return false
+		}
+	}
+	return true
 }
 
 func requestFromLoopback(r *http.Request) bool {

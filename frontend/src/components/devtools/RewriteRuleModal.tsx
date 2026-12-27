@@ -895,6 +895,7 @@ export const RewriteRuleModal: React.FC = () => {
                   (rule.action.modifies ?? []).map((item) => (
                     <Box
                       key={item.id}
+                      className="group"
                       sx={{ display: 'flex', alignItems: 'center', gap: '0.5rem', borderBottom: '1px solid var(--border-subtle)', borderColor: 'var(--border-subtle)', px: '0.625rem', py: '6px', ml: '-5px', '&:last-of-type': { borderBottomWidth: '0px', borderBottomStyle: 'solid' }, '&:hover': { backgroundColor: 'var(--bg-hover)' } }}
                     >
                       <Checkbox checked={item.isEnabled} onCheckedChange={(v) => toggleModifyItem(item.id, v === true)} />

@@ -57,9 +57,18 @@ func DecodeBodyForInspect(raw []byte, contentEncoding, contentType string) (text
 }
 
 func decompressBody(raw []byte, encoding string) []byte {
+	out, _ := decompressBodyWithLimit(raw, encoding, maxInspectTextBytes*2)
+	return out
+}
+
+func decompressBodyFull(raw []byte, encoding string) ([]byte, bool) {
+	return decompressBodyWithLimit(raw, encoding, maxProxyBodyBytes)
+}
+
+func decompressBodyWithLimit(raw []byte, encoding string, maxBytes int64) ([]byte, bool) {
 	enc := strings.ToLower(strings.TrimSpace(encoding))
 	if enc == "" || enc == "identity" {
-		return raw
+		return raw, true
 	}
 	parts := strings.Split(enc, ",")
 	cur := raw
@@ -69,52 +78,46 @@ func decompressBody(raw []byte, encoding string) []byte {
 		if single == "" || single == "identity" {
 			continue
 		}
-		cur = decompressSingle(cur, single)
+		next, ok := decompressSingleWithLimit(cur, single, maxBytes)
+		if !ok {
+			return raw, false
+		}
+		cur = next
 	}
-	return cur
+	return cur, true
 }
 
-func decompressSingle(raw []byte, enc string) []byte {
+func decompressSingleWithLimit(raw []byte, enc string, maxBytes int64) ([]byte, bool) {
+	readAll := func(r io.Reader) ([]byte, bool) {
+		out, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+		if err != nil || int64(len(out)) > maxBytes {
+			return nil, false
+		}
+		return out, true
+	}
 	switch enc {
 	case "gzip":
 		r, err := gzip.NewReader(bytes.NewReader(raw))
 		if err != nil {
-			return raw
+			return raw, false
 		}
 		defer r.Close()
-		out, err := io.ReadAll(io.LimitReader(r, maxInspectTextBytes*2))
-		if err != nil {
-			return raw
-		}
-		return out
+		return readAll(r)
 	case "deflate":
 		r := flate.NewReader(bytes.NewReader(raw))
 		defer r.Close()
-		out, err := io.ReadAll(io.LimitReader(r, maxInspectTextBytes*2))
-		if err != nil {
-			return raw
-		}
-		return out
+		return readAll(r)
 	case "br":
-		r := brotli.NewReader(bytes.NewReader(raw))
-		out, err := io.ReadAll(io.LimitReader(r, maxInspectTextBytes*2))
-		if err != nil {
-			return raw
-		}
-		return out
+		return readAll(brotli.NewReader(bytes.NewReader(raw)))
 	case "zstd":
 		r, err := zstd.NewReader(bytes.NewReader(raw))
 		if err != nil {
-			return raw
+			return raw, false
 		}
 		defer r.Close()
-		out, err := io.ReadAll(io.LimitReader(r, maxInspectTextBytes*2))
-		if err != nil {
-			return raw
-		}
-		return out
+		return readAll(r)
 	default:
-		return raw
+		return raw, false
 	}
 }
 

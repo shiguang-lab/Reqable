@@ -39,7 +39,6 @@ const ACCENT_SWATCHES: Array<{ name: string; color: string }> = [
   { name: '灰色', color: '#9CA3AF' },
 ];
 
-const CODE_THEMES = ['Atom One', 'Monokai', 'Dracula', 'GitHub Dark', 'Solarized Dark', 'Xcode'];
 const UI_SCALES = [80, 90, 100, 110, 125, 150];
 
 const SectionRow: React.FC<{
@@ -126,10 +125,25 @@ export const SettingsWindow: React.FC = () => {
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [appInfo, setAppInfo] = useState({ version: '1.0.0', build: '1', arch: '', os: '' });
+  const toastTimerRef = React.useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   const flashToast = (msg: string) => {
     setToastMsg(msg);
-    window.setTimeout(() => setToastMsg(null), 2200);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setToastMsg(null);
+    }, 2200);
   };
 
   useEffect(() => {
@@ -366,28 +380,6 @@ export const SettingsWindow: React.FC = () => {
             </Box>
           </Box>
 
-          {/* 代码配色 */}
-          <Box>
-            <Box sx={{ fontSize: 'var(--fs-xl)', fontWeight: 500, color: 'var(--text-primary)', mb: '6px' }}>
-              代码配色
-            </Box>
-            <Select
-              value={prefs.codeTheme || 'Atom One'}
-              onValueChange={(v) => void patchPrefs({ codeTheme: v })}
-            >
-              <SelectTrigger sx={underlineSelectTriggerSx}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {CODE_THEMES.map((t) => (
-                  <SelectItem key={t} value={t}>
-                    {t}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </Box>
-
           {/* 显示缩放 */}
           <Box>
             <Box sx={{ fontSize: 'var(--fs-xl)', fontWeight: 500, color: 'var(--text-primary)', mb: '6px' }}>
@@ -406,25 +398,6 @@ export const SettingsWindow: React.FC = () => {
                     {`${s}%`}
                   </SelectItem>
                 ))}
-              </SelectContent>
-            </Select>
-          </Box>
-
-          {/* 语言 */}
-          <Box>
-            <Box sx={{ fontSize: 'var(--fs-xl)', fontWeight: 500, color: 'var(--text-primary)', mb: '6px' }}>
-              语言
-            </Box>
-            <Select
-              value={prefs.language || 'zh-CN'}
-              onValueChange={(v) => void patchPrefs({ language: v })}
-            >
-              <SelectTrigger sx={underlineSelectTriggerSx}>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="zh-CN">简体中文</SelectItem>
-                <SelectItem value="en">English</SelectItem>
               </SelectContent>
             </Select>
           </Box>
@@ -451,12 +424,6 @@ export const SettingsWindow: React.FC = () => {
             onCheckedChange={(v) => void patchPrefs({ tableMode: v })}
           />
           <ToggleSettingRow
-            title="URL输入提示"
-            desc="在URL输入框下拉列表中提供近期访问的URL。"
-            checked={prefs.urlAutocomplete ?? true}
-            onCheckedChange={(v) => void patchPrefs({ urlAutocomplete: v })}
-          />
-          <ToggleSettingRow
             title="快速创建HTTP"
             desc='在工具条 "+" 号旁创建API时，默认创建HTTP请求而不再弹出选择菜单。'
             checked={Boolean(prefs.quickCreateHttp)}
@@ -477,12 +444,6 @@ export const SettingsWindow: React.FC = () => {
             desc='开启自动调试后，Askable启动后将会自动开启代理服务，无需手动点击"调试"按钮。'
             checked={Boolean(prefs.autoStartProxy)}
             onCheckedChange={(v) => void patchPrefs({ autoStartProxy: v })}
-          />
-          <ToggleSettingRow
-            title="调试日志"
-            desc="开启调试日志后，会更多信息输出日志以便于开发者排查问题，其中可能会包含敏感信息，请勿向开发人员提供非安全信息。"
-            checked={Boolean(prefs.debugLog)}
-            onCheckedChange={(v) => void patchPrefs({ debugLog: v })}
           />
           <Box>
             <Box sx={{ fontSize: 'var(--fs-xl)', fontWeight: 500, color: 'var(--text-primary)' }}>
@@ -548,7 +509,7 @@ export const SettingsWindow: React.FC = () => {
             desc="允许外部设备向本机发送请求或通过二维码进入调试模式。"
             checked={Boolean(prefs.deviceCollab)}
             onCheckedChange={(v) => {
-              void api.setDeviceCollab(v).then((saved) => setPrefs(saved)).catch((err: Error) => useAppStore.getState().showToast(err.message));
+              void api.setDeviceCollab(v).then((saved) => setPrefs(saved)).catch((err: Error) => flashToast(err.message));
             }}
           />
           <ToggleSettingRow
@@ -556,7 +517,7 @@ export const SettingsWindow: React.FC = () => {
             desc="启用广播发现，允许同一局域网下的其他设备自动搜索连接。"
             checked={Boolean(prefs.deviceDiscovery)}
             onCheckedChange={(v) => {
-              void api.setDeviceDiscovery(v).then((saved) => setPrefs(saved)).catch((err: Error) => useAppStore.getState().showToast(err.message));
+              void api.setDeviceDiscovery(v).then((saved) => setPrefs(saved)).catch((err: Error) => flashToast(err.message));
             }}
           />
           <Box>
@@ -681,7 +642,7 @@ export const SettingsWindow: React.FC = () => {
                 重置应用
               </Box>
               <Box sx={{ mt: '4px', fontSize: 'var(--fs-sm)', color: 'var(--text-secondary)' }}>
-                删除一切用户数据，并将应用恢复到初始状态。
+                将应用偏好设置恢复为默认值（保留抓包历史与工作区数据）。
               </Box>
             </Box>
             <ButtonBase

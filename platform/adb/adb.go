@@ -317,8 +317,10 @@ func probePaths(adbPath, serial string, paths []string) (installed bool, known b
 			return true, true, text
 		}
 		if strings.Contains(text, "Permission denied") {
-			// readable denial still means we could talk to the device; treat as not installed / known
-			known = true
+			// Unreadable directory means installation status is unknown (do not report false negative).
+			if msg == "" {
+				msg = "permission denied"
+			}
 			continue
 		}
 		if err == nil && (text == "" || strings.Contains(strings.ToLower(text), "no such file")) {

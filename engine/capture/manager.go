@@ -579,12 +579,8 @@ func (m *Manager) ExportSnapshot() []*model.TrafficRecord {
 		if rec == nil {
 			continue
 		}
-		cp := *rec
-		cp.ReqHeaders = append([]model.HeaderEntry(nil), rec.ReqHeaders...)
-		cp.RespHeaders = append([]model.HeaderEntry(nil), rec.RespHeaders...)
-		cp.MatchedRules = append([]model.MatchedRuleRef(nil), rec.MatchedRules...)
-		cp.WSFrames = append([]model.WSFrame(nil), rec.WSFrames...)
-		out = append(out, &cp)
+		cp := cloneRecord(rec)
+		out = append(out, cp)
 	}
 	return out
 }
@@ -803,17 +799,19 @@ func (m *Manager) DeleteByIDs(ids []string) {
 func (m *Manager) mutateRecord(id string, fn func(*model.TrafficRecord)) (*model.TrafficRecord, bool) {
 	m.mu.Lock()
 	rec, ok := m.byID[id]
+	var cp *model.TrafficRecord
 	if ok {
 		fn(rec)
 		m.version++
 		rec.SyncVersion = m.version
+		cp = cloneRecord(rec)
 	}
 	cb := m.onChange
 	m.mu.Unlock()
 	if ok && cb != nil {
 		cb()
 	}
-	return rec, ok
+	return cp, ok
 }
 
 // SetBookmark toggles bookmark status and optional highlight color for a record.
@@ -891,7 +889,6 @@ func (m *Manager) ClearBookmarks() {
 	if changed {
 		m.version = nextVer
 		if m.wb.inited {
-			m.wb.favoriteCount = 0
 			m.wb.contentVer++
 		}
 	}

@@ -207,7 +207,7 @@ func (s *Server) handleSOCKS4(pc *peekConn) {
 	var host string
 	if ipBytes[0] == 0 && ipBytes[1] == 0 && ipBytes[2] == 0 && ipBytes[3] != 0 {
 		domain, err := readNullTerminatedString(pc.r, 512)
-		if err != nil || domain == "" {
+		if err != nil || domain == "" || !isValidSOCKSHost(domain) {
 			_, _ = pc.Write([]byte{0x00, 0x5B, 0, 0, 0, 0, 0, 0})
 			_ = pc.Close()
 			return
@@ -218,6 +218,11 @@ func (s *Server) handleSOCKS4(pc *peekConn) {
 	}
 
 	targetHost := net.JoinHostPort(host, strconv.Itoa(port))
+	if s.isSelfTarget(targetHost) {
+		_, _ = pc.Write([]byte{0x00, 0x5B, 0, 0, 0, 0, 0, 0})
+		_ = pc.Close()
+		return
+	}
 	clientAddr := ""
 	if pc.RemoteAddr() != nil {
 		clientAddr = pc.RemoteAddr().String()
@@ -263,6 +268,7 @@ func (s *Server) handleSOCKS5(conn net.Conn) {
 			_ = pc.Close()
 		}
 	}()
+	_ = pc.SetReadDeadline(time.Now().Add(15 * time.Second))
 
 	// 1. Greeting: VER(1) | NMETHODS(1) | METHODS(N)
 	hdr := make([]byte, 2)
@@ -301,13 +307,19 @@ func (s *Server) handleSOCKS5(conn net.Conn) {
 	}
 
 	host, port, err := readSOCKS5Address(pc, reqHdr[3])
-	if err != nil {
+	_ = pc.SetReadDeadline(time.Time{})
+	if err != nil || !isValidSOCKSHost(host) {
 		_, _ = pc.Write([]byte{0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		_ = pc.Close()
 		return
 	}
 
 	targetHost := net.JoinHostPort(host, strconv.Itoa(port))
+	if s.isSelfTarget(targetHost) {
+		_, _ = pc.Write([]byte{0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+		_ = pc.Close()
+		return
+	}
 	clientAddr := ""
 	if pc.RemoteAddr() != nil {
 		clientAddr = pc.RemoteAddr().String()
@@ -536,6 +548,9 @@ func (s *Server) handleSOCKS5UDPAssociate(pc *peekConn, clientAddr string) {
 			payload := pkt[hdrLen:n]
 			flow := flows[target]
 			if flow == nil {
+				if len(flows) >= 256 {
+					continue
+				}
 				dstUDP, rErr := net.ResolveUDPAddr(network, target)
 				if rErr != nil {
 					continue
@@ -686,6 +701,19 @@ func looksLikeHTTP(b []byte) bool {
 		}
 	}
 	return false
+}
+
+func isValidSOCKSHost(host string) bool {
+	if host == "" || len(host) > 255 {
+		return false
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c <= 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) servePlainHTTPConn(clientConn net.Conn, targetHost, clientAddr string, meta *connMeta) {

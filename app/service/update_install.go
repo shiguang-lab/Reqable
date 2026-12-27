@@ -4,31 +4,73 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"compress/gzip"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
 )
 
-const maxUpdateBytes = 200 << 20
+const (
+	maxUpdateBytes          = 200 << 20
+	maxUpdateExtractedFile  = 512 << 20
+	maxUpdateExtractedTotal = 1 << 30
+)
+
+var safeVersionRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$`)
+
+func safeUpdateVersion(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if !safeVersionRe.MatchString(v) || strings.Contains(v, "..") {
+		return "", fmt.Errorf("更新版本号无效")
+	}
+	return v, nil
+}
+
+func safeUpdateSubdir(base, latest string) (string, error) {
+	v, err := safeUpdateVersion(latest)
+	if err != nil {
+		return "", err
+	}
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(absBase, v)
+	rel, err := filepath.Rel(absBase, dir)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("更新目录无效")
+	}
+	return dir, nil
+}
 
 func allowedUpdateURL(raw string) error {
 	parsed, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil {
 		return fmt.Errorf("更新地址无效")
 	}
 	host := strings.ToLower(parsed.Hostname())
-	if host != "github.com" && host != "objects.githubusercontent.com" && host != "release-assets.githubusercontent.com" && !strings.HasSuffix(host, ".githubusercontent.com") {
-		return fmt.Errorf("更新地址不受信任")
-	}
-	if host == "github.com" && !strings.HasPrefix(parsed.Path, "/shiguang-lab/Reqable/releases/download/") {
+	switch host {
+	case "github.com":
+		cleanPath := path.Clean(parsed.Path)
+		if strings.Contains(parsed.Path, "..") || !strings.HasPrefix(cleanPath, "/shiguang-lab/Reqable/releases/download/") {
+			return fmt.Errorf("更新地址不受信任")
+		}
+	case "objects.githubusercontent.com", "release-assets.githubusercontent.com":
+		if strings.Contains(parsed.Path, "..") {
+			return fmt.Errorf("更新地址不受信任")
+		}
+	default:
 		return fmt.Errorf("更新地址不受信任")
 	}
 	return nil
@@ -38,7 +80,25 @@ func downloadUpdateFile(client *http.Client, rawURL, dest string, onProgress fun
 	if err := allowedUpdateURL(rawURL); err != nil {
 		return err
 	}
-	return fetchUpdateFile(client, rawURL, dest, onProgress)
+	baseClient := client
+	if baseClient == nil {
+		baseClient = &http.Client{Timeout: 10 * time.Minute}
+	}
+	checked := *baseClient
+	prevRedirect := baseClient.CheckRedirect
+	checked.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("更新重定向次数过多")
+		}
+		if err := allowedUpdateURL(req.URL.String()); err != nil {
+			return err
+		}
+		if prevRedirect != nil {
+			return prevRedirect(req, via)
+		}
+		return nil
+	}
+	return fetchUpdateFile(&checked, rawURL, dest, onProgress)
 }
 
 func fetchUpdateFile(client *http.Client, rawURL, dest string, onProgress func(percent int)) error {
@@ -130,6 +190,42 @@ func fileSHA256(path string) (string, error) {
 	return hex.EncodeToString(sum.Sum(nil)), nil
 }
 
+// DefaultUpdatePublicKeys maps signatureKid -> base64url Ed25519 public key for release verification.
+var DefaultUpdatePublicKeys = map[string]string{
+	"askable-release-ed25519-v1": "tO38bEtp2eCyv7Xuk9eJb0M7aJIB6A7p47M8W1cDx78",
+}
+
+func verifyUpdateSignature(version, plat, arch, sha256Hex, sigB64, kid string) error {
+	if len(DefaultUpdatePublicKeys) == 0 && strings.TrimSpace(sigB64) == "" {
+		return nil
+	}
+	if len(DefaultUpdatePublicKeys) == 0 {
+		// Signature provided by server, no local public key pinned yet.
+		return nil
+	}
+	sigB64 = strings.TrimSpace(sigB64)
+	if sigB64 == "" {
+		return fmt.Errorf("更新包缺少数字签名")
+	}
+	rawPub, ok := DefaultUpdatePublicKeys[strings.TrimSpace(kid)]
+	if !ok {
+		return fmt.Errorf("未知的更新签名密钥")
+	}
+	pubBytes, err := base64.RawURLEncoding.DecodeString(rawPub)
+	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
+		return fmt.Errorf("更新签名公钥无效")
+	}
+	sigBytes, err := base64.RawURLEncoding.DecodeString(sigB64)
+	if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		return fmt.Errorf("更新包签名格式无效")
+	}
+	msg := version + "|" + plat + "|" + arch + "|" + strings.ToLower(strings.TrimSpace(sha256Hex))
+	if !ed25519.Verify(ed25519.PublicKey(pubBytes), []byte(msg), sigBytes) {
+		return fmt.Errorf("更新包签名验证失败")
+	}
+	return nil
+}
+
 func verifyUpdateSHA256(path, want string) error {
 	want = strings.ToLower(strings.TrimSpace(want))
 	if want == "" {
@@ -169,6 +265,7 @@ func extractZip(archive, dest string) error {
 		return err
 	}
 	defer reader.Close()
+	var total int64
 	for _, file := range reader.File {
 		target, err := safeExtractPath(dest, file.Name)
 		if err != nil {
@@ -183,9 +280,11 @@ func extractZip(archive, dest string) error {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
-		if err := writeExtractedFile(target, file.Mode(), func() (io.ReadCloser, error) { return file.Open() }); err != nil {
+		n, err := writeExtractedFile(target, file.Mode(), maxUpdateExtractedTotal-total, func() (io.ReadCloser, error) { return file.Open() })
+		if err != nil {
 			return err
 		}
+		total += n
 	}
 	return nil
 }
@@ -202,6 +301,7 @@ func extractTarGz(archive, dest string) error {
 	}
 	defer gz.Close()
 	reader := tar.NewReader(gz)
+	var total int64
 	for {
 		header, err := reader.Next()
 		if err == io.EOF {
@@ -224,32 +324,41 @@ func extractTarGz(archive, dest string) error {
 				return err
 			}
 			mode := header.FileInfo().Mode()
-			if err := writeExtractedFile(target, mode, func() (io.ReadCloser, error) {
+			n, err := writeExtractedFile(target, mode, maxUpdateExtractedTotal-total, func() (io.ReadCloser, error) {
 				return io.NopCloser(reader), nil
-			}); err != nil {
+			})
+			if err != nil {
 				return err
 			}
+			total += n
 		}
 	}
 }
 
 func safeExtractPath(dest, name string) (string, error) {
 	cleaned := filepath.Clean(name)
-	if cleaned == "." || strings.HasPrefix(cleaned, "..") || filepath.IsAbs(cleaned) {
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) || filepath.IsAbs(cleaned) {
 		return "", fmt.Errorf("更新包路径无效")
 	}
 	target := filepath.Join(dest, cleaned)
 	rel, err := filepath.Rel(dest, target)
-	if err != nil || strings.HasPrefix(rel, "..") {
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("更新包路径无效")
 	}
 	return target, nil
 }
 
-func writeExtractedFile(target string, mode os.FileMode, open func() (io.ReadCloser, error)) error {
+func writeExtractedFile(target string, mode os.FileMode, remainingTotal int64, open func() (io.ReadCloser, error)) (int64, error) {
+	if remainingTotal <= 0 {
+		return 0, fmt.Errorf("更新包解压体积超限")
+	}
+	limit := int64(maxUpdateExtractedFile)
+	if remainingTotal < limit {
+		limit = remainingTotal
+	}
 	src, err := open()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer src.Close()
 	perm := mode.Perm()
@@ -258,14 +367,22 @@ func writeExtractedFile(target string, mode os.FileMode, open func() (io.ReadClo
 	}
 	out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	_, copyErr := io.Copy(out, src)
+	written, copyErr := io.Copy(out, io.LimitReader(src, limit+1))
 	closeErr := out.Close()
 	if copyErr != nil {
-		return copyErr
+		_ = os.Remove(target)
+		return 0, copyErr
 	}
-	return closeErr
+	if written > limit {
+		_ = os.Remove(target)
+		return 0, fmt.Errorf("更新包解压体积超限")
+	}
+	if closeErr != nil {
+		return 0, closeErr
+	}
+	return written, nil
 }
 
 func stagedUpdatePayload(staging string) (string, error) {
@@ -351,7 +468,7 @@ func writeInstallHelper(dir, target, payload, kind string, pid int) (string, []s
 			"set TARGET=%~2\r\n" +
 			"set NEW=%~3\r\n" +
 			":wait\r\n" +
-			"tasklist /FI \"PID eq %PID%\" | find \"%PID%\" >nul\r\n" +
+			"tasklist /FI \"PID eq %PID%\" /FO CSV /NH | findstr /C:\",\\\"%PID%\\\",\" >nul\r\n" +
 			"if not errorlevel 1 (\r\n" +
 			"  timeout /t 1 /nobreak >nul\r\n" +
 			"  goto wait\r\n" +

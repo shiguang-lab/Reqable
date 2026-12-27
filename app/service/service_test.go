@@ -136,7 +136,9 @@ func TestSystemProxyHostFallback(t *testing.T) {
 
 	fake := &fakeSysProxy{}
 	c.ProxyService.sysProxy = fake
-	c.Prefs.ProxyHost = "" // simulate blank host preference
+	mutatePrefs(c.Prefs, func(p *model.AppPrefs) {
+		p.ProxyHost = "" // simulate blank host preference
+	})
 
 	if _, err := c.ProxyService.SetOverrideSystemProxy(true); err != nil {
 		t.Fatalf("SetOverrideSystemProxy: %v", err)
@@ -159,13 +161,15 @@ func TestProxyEnabledRestoredOnRelaunch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewContainer: %v", err)
 	}
-	c1.Prefs.ProxyHost = "127.0.0.1"
-	c1.Prefs.ProxyPort = port
+	mutatePrefs(c1.Prefs, func(p *model.AppPrefs) {
+		p.ProxyHost = "127.0.0.1"
+		p.ProxyPort = port
+	})
 	c1.ProxyService.sysProxy = &fakeSysProxy{}
 	if _, err := c1.ProxyService.Start(); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	if !c1.Prefs.ProxyEnabled {
+	if !readPrefsSnapshot(c1.Prefs).ProxyEnabled {
 		t.Fatalf("expected ProxyEnabled=true after Start")
 	}
 	c1.Shutdown()
@@ -176,8 +180,8 @@ func TestProxyEnabledRestoredOnRelaunch(t *testing.T) {
 	}
 	defer c2.Shutdown()
 	st := c2.ProxyService.GetStatus()
-	if !c2.Prefs.ProxyEnabled || !st.Running {
-		t.Fatalf("expected proxy auto-started on relaunch, prefs.ProxyEnabled=%v st=%#v", c2.Prefs.ProxyEnabled, st)
+	if !readPrefsSnapshot(c2.Prefs).ProxyEnabled || !st.Running {
+		t.Fatalf("expected proxy auto-started on relaunch, prefs.ProxyEnabled=%v st=%#v", readPrefsSnapshot(c2.Prefs).ProxyEnabled, st)
 	}
 }
 
@@ -191,7 +195,9 @@ func TestAutoSystemProxyLifecycleOnStartAndStop(t *testing.T) {
 
 	fake := &fakeSysProxy{}
 	c.ProxyService.sysProxy = fake
-	c.Prefs.ProxyPort = 0 // use ephemeral port so Start never conflicts
+	mutatePrefs(c.Prefs, func(p *model.AppPrefs) {
+		p.ProxyPort = 0 // use ephemeral port so Start never conflicts
+	})
 
 	// Default AutoSystemProxy=true: stopped -> sysProxy disabled
 	if c.ProxyService.GetStatus().OverrideSystemProxy {
@@ -215,7 +221,7 @@ func TestAutoSystemProxyLifecycleOnStartAndStop(t *testing.T) {
 	if stStop.Running || stStop.OverrideSystemProxy || fake.enabled {
 		t.Fatalf("expected Stop() to auto-disable system proxy, got st=%#v fake.enabled=%v", stStop, fake.enabled)
 	}
-	if !c.Prefs.AutoSystemProxy {
+	if !readPrefsSnapshot(c.Prefs).AutoSystemProxy {
 		t.Fatalf("expected AutoSystemProxy to remain true after Stop()")
 	}
 }
@@ -237,8 +243,10 @@ func TestStartStealsLocalhostFromWildcardOccupier(t *testing.T) {
 
 	fake := &fakeSysProxy{}
 	c.ProxyService.sysProxy = fake
-	c.Prefs.ProxyHost = "127.0.0.1"
-	c.Prefs.ProxyPort = port
+	mutatePrefs(c.Prefs, func(p *model.AppPrefs) {
+		p.ProxyHost = "127.0.0.1"
+		p.ProxyPort = port
+	})
 
 	st, err := c.ProxyService.Start()
 	if err != nil {
@@ -271,8 +279,10 @@ func TestStartDetectsPortConflictWhenWildcardAndLocalhostTaken(t *testing.T) {
 
 	fake := &fakeSysProxy{}
 	c.ProxyService.sysProxy = fake
-	c.Prefs.ProxyHost = "127.0.0.1"
-	c.Prefs.ProxyPort = port
+	mutatePrefs(c.Prefs, func(p *model.AppPrefs) {
+		p.ProxyHost = "127.0.0.1"
+		p.ProxyPort = port
+	})
 
 	st, err := c.ProxyService.Start()
 	if err == nil || !strings.Contains(err.Error(), "已被占用") {

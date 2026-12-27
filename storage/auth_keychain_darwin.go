@@ -3,6 +3,7 @@
 package storage
 
 import (
+	"bytes"
 	"encoding/json"
 	"os/exec"
 	"strings"
@@ -15,9 +16,16 @@ type keychainTokens struct {
 	LicenseToken string `json:"licenseToken,omitempty"`
 }
 
+func quoteSecurityArg(s string) string {
+	return `"` + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), `"`, `\"`) + `"`
+}
+
 func saveAuthSecretsToKeychain(account string, refreshToken, licenseToken string) bool {
 	if account == "" {
 		account = "default"
+	}
+	if strings.ContainsAny(account, "\r\n\x00") {
+		return false
 	}
 	payload, err := json.Marshal(keychainTokens{
 		RefreshToken: refreshToken,
@@ -26,9 +34,15 @@ func saveAuthSecretsToKeychain(account string, refreshToken, licenseToken string
 	if err != nil {
 		return false
 	}
-	cmd := exec.Command("/usr/bin/security", "add-generic-password",
-		"-U", "-a", account, "-s", keychainService, "-w", string(payload))
-	return cmd.Run() == nil
+	// Pass the secret over stdin via `security -i` so tokens never appear in process argv (`ps`).
+	cmdLine := "add-generic-password -U -a " + quoteSecurityArg(account) +
+		" -s " + quoteSecurityArg(keychainService) +
+		" -w " + quoteSecurityArg(string(payload)) + "\n"
+	cmd := exec.Command("/usr/bin/security", "-i")
+	cmd.Stdin = strings.NewReader(cmdLine)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	return cmd.Run() == nil && !strings.Contains(stderr.String(), "Error:")
 }
 
 func loadAuthSecretsFromKeychain(account string) (refreshToken, licenseToken string, ok bool) {

@@ -37,6 +37,7 @@ func TestLocalAPIMasksRewriteSecretsWhenEnabled(t *testing.T) {
 		},
 	})
 	req := httptest.NewRequest(http.MethodPost, "/capture/rewrite/create", bytes.NewReader(body))
+	req.Host = "127.0.0.1:9000"
 	req.RemoteAddr = "127.0.0.1:4321"
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
@@ -56,6 +57,7 @@ func TestLocalAPIMasksRewriteSecretsWhenEnabled(t *testing.T) {
 	}
 
 	listReq := httptest.NewRequest(http.MethodGet, "/capture/rewrite/list", nil)
+	listReq.Host = "127.0.0.1:9000"
 	listReq.RemoteAddr = "127.0.0.1:4321"
 	listW := httptest.NewRecorder()
 	if !api.Serve(listW, listReq) || strings.Contains(listW.Body.String(), "api-secret") {
@@ -81,6 +83,7 @@ func TestLocalAPIRewriteCRUD(t *testing.T) {
 			r = httptest.NewRequest(method, path, bytes.NewReader(b))
 			r.Header.Set("Content-Type", "application/json")
 		}
+		r.Host = "127.0.0.1:9000"
 		r.RemoteAddr = "127.0.0.1:4321"
 		w := httptest.NewRecorder()
 		if !api.Serve(w, r) {

@@ -917,6 +917,10 @@ export interface UpdateStatus {
   notes?: string;
   download?: string;
   sha256?: string;
+  signature?: string;
+  signatureKid?: string;
+  platform?: string;
+  arch?: string;
   percent: number;
   message: string;
   canInstall: boolean;

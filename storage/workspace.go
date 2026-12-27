@@ -113,28 +113,46 @@ func (s *Store) SaveSpecs(items []model.SavedSpecFile) error {
 	}
 	root := filepath.Join(s.dataDir, "specs")
 	for _, item := range items {
-		folder := strings.TrimSpace(item.Folder)
-		name := strings.TrimSpace(item.Name)
-		if folder == "" || name == "" {
+		folder, err := safeSpecSegment(item.Folder)
+		if err != nil {
+			continue
+		}
+		name, err := safeSpecSegment(item.Name)
+		if err != nil {
 			continue
 		}
 		dir := filepath.Join(root, folder)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err
 		}
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(item.Content), 0o644); err != nil {
+		target := filepath.Join(dir, name)
+		if rel, err := filepath.Rel(root, target); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		if err := os.WriteFile(target, []byte(item.Content), 0o600); err != nil {
 			return err
 		}
 	}
 	folders, _ := s.LoadSpecFolders()
 	for _, folder := range folders {
-		folder = strings.TrimSpace(folder)
-		if folder == "" {
+		safe, err := safeSpecSegment(folder)
+		if err != nil {
 			continue
 		}
-		_ = os.MkdirAll(filepath.Join(root, folder), 0o755)
+		_ = os.MkdirAll(filepath.Join(root, safe), 0o755)
 	}
 	return nil
+}
+
+func safeSpecSegment(raw string) (string, error) {
+	v := strings.TrimSpace(raw)
+	if v == "" || v == "." || v == ".." {
+		return "", errors.New("invalid spec path segment")
+	}
+	if strings.ContainsAny(v, `/\:`+"\x00") || filepath.IsAbs(v) {
+		return "", errors.New("invalid spec path segment")
+	}
+	return v, nil
 }
 
 // LoadRecentFiles reads the recent session file list.

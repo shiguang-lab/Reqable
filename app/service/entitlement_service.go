@@ -329,9 +329,8 @@ func (s *EntitlementService) StartTrial() (entitlement.Snapshot, error) {
 	s.trialAt = time.Now()
 	s.trialMu.Unlock()
 	if s.auth != nil {
-		if _, err := s.auth.RefreshUserInfo(); err != nil {
-			return entitlement.Snapshot{}, err
-		}
+		// Trial is already activated server-side; refresh best-effort without reporting a false failure.
+		_, _ = s.auth.RefreshUserInfo()
 	}
 	s.EmitUpdated()
 	return s.GetSnapshot(), nil

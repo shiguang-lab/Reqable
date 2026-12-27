@@ -5,30 +5,36 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/askable/askable/engine/model"
 )
 
 var (
-	filterRegexCache      sync.Map
-	filterRegexCacheCount atomic.Int64
+	filterRegexCacheMu sync.RWMutex
+	filterRegexCache   = make(map[string]*regexp.Regexp)
 )
 
 func compileFilterRegexp(expr string) (*regexp.Regexp, error) {
-	if v, ok := filterRegexCache.Load(expr); ok {
-		return v.(*regexp.Regexp), nil
+	filterRegexCacheMu.RLock()
+	re, ok := filterRegexCache[expr]
+	filterRegexCacheMu.RUnlock()
+	if ok {
+		return re, nil
 	}
 	re, err := regexp.Compile(expr)
 	if err != nil {
 		return nil, err
 	}
-	if filterRegexCacheCount.Load() > 2048 {
-		filterRegexCache = sync.Map{}
-		filterRegexCacheCount.Store(0)
+	filterRegexCacheMu.Lock()
+	if existing, exists := filterRegexCache[expr]; exists {
+		filterRegexCacheMu.Unlock()
+		return existing, nil
 	}
-	filterRegexCache.Store(expr, re)
-	filterRegexCacheCount.Add(1)
+	if len(filterRegexCache) >= 2048 {
+		filterRegexCache = make(map[string]*regexp.Regexp)
+	}
+	filterRegexCache[expr] = re
+	filterRegexCacheMu.Unlock()
 	return re, nil
 }
 

@@ -365,9 +365,11 @@ func (st *reflectStream) recv() ([]byte, error) {
 				return nil, errors.New("empty reflection response")
 			}
 			if res.resp.StatusCode != http.StatusOK {
+				_ = res.resp.Body.Close()
 				return nil, &reflectionStatusError{code: res.resp.StatusCode, msg: fmt.Sprintf("status %d", res.resp.StatusCode)}
 			}
 			if code, ok := grpcStatusOf(res.resp.Header); ok && code != 0 {
+				_ = res.resp.Body.Close()
 				return nil, &reflectionStatusError{code: code, msg: res.resp.Header.Get("grpc-message")}
 			}
 			st.body = res.resp.Body

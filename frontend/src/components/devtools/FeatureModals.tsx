@@ -121,6 +121,7 @@ export const ReverseProxyModal: React.FC = () => {
 export const ReportInboxModal: React.FC = () => {
   const open = useAppStore((s) => s.reportInboxOpen);
   const setOpen = useAppStore((s) => s.setReportInboxOpen);
+  const reportRunning = useWorkspaceStore((s) => Boolean(s.reportStatus?.running));
   const [reports, setReports] = useState<ReportEntry[]>([]);
 
   useEffect(() => {
@@ -129,9 +130,10 @@ export const ReportInboxModal: React.FC = () => {
       void api.listReports().then(setReports).catch(() => setReports([]));
     };
     load();
+    if (!reportRunning) return;
     const timer = window.setInterval(load, 2000);
     return () => window.clearInterval(timer);
-  }, [open]);
+  }, [open, reportRunning]);
 
   return (
     <AskableModal
@@ -184,16 +186,24 @@ export const AccessTokenModal: React.FC = () => {
   const setOpen = useAppStore((s) => s.setAccessTokenOpen);
   const showToast = useAppStore((s) => s.showToast);
   const [access, setAccess] = useState<MCPAccess>({ running: false, url: '', token: '' });
+  const [revealToken, setRevealToken] = useState(false);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setRevealToken(false);
+      return;
+    }
     void api.getMcpAccess().then(setAccess).catch(() => setAccess({ running: false, url: '', token: '' }));
   }, [open]);
 
   const copy = async (value: string) => {
     if (!value) return;
-    await navigator.clipboard.writeText(value);
-    showToast('已复制');
+    try {
+      await navigator.clipboard.writeText(value);
+      showToast('已复制');
+    } catch {
+      showToast('复制失败', { variant: 'error' });
+    }
   };
 
   return (
@@ -216,7 +226,14 @@ export const AccessTokenModal: React.FC = () => {
         </Box>
         <Box sx={{ fontSize: 'var(--fs-sm)', color: 'var(--text-secondary)' }}>令牌</Box>
         <Box sx={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
-          <Box sx={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-sm)', wordBreak: 'break-all' }}>{access.token || '—'}</Box>
+          <Box sx={{ flex: 1, fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-sm)', wordBreak: 'break-all' }}>
+            {access.token ? (revealToken ? access.token : `${access.token.slice(0, 6)}••••••••••••`) : '—'}
+          </Box>
+          {access.token && (
+            <ButtonBase type="button" onClick={() => setRevealToken((v) => !v)} sx={{ color: 'var(--text-secondary)', fontSize: 'var(--fs-sm)' }}>
+              {revealToken ? '隐藏' : '显示'}
+            </ButtonBase>
+          )}
           <ButtonBase type="button" onClick={() => void copy(access.token)} sx={{ color: 'var(--accent)', fontSize: 'var(--fs-sm)' }}>复制</ButtonBase>
         </Box>
       </Box>

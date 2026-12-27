@@ -116,6 +116,7 @@ func NewAuthService(store *storage.Store, bus *eventbus.Bus, openURL func(string
 		billingOrigin: billingOrigin,
 		openURL:       openURL,
 		now:           time.Now,
+		sessionEpoch:  1,
 	}
 	if store != nil {
 		if sess, err := store.LoadAuthSession(); err == nil {
@@ -554,6 +555,9 @@ func (s *AuthService) RefreshUserInfo() (AuthState, error) {
 		if tokens.RefreshToken != "" {
 			sess.RefreshToken = tokens.RefreshToken
 		}
+		if tokens.LicenseToken != "" {
+			sess.LicenseToken = tokens.LicenseToken
+		}
 		sess.ExpiresAt = s.now().Add(time.Duration(tokens.ExpiresIn) * time.Second).Unix()
 		return nil
 	}
@@ -632,6 +636,7 @@ func (s *AuthService) RefreshUserInfo() (AuthState, error) {
 func (s *AuthService) Logout() error {
 	s.mu.Lock()
 	refreshToken := s.session.RefreshToken
+	epoch := s.sessionEpoch
 	s.mu.Unlock()
 
 	if refreshToken != "" {
@@ -639,13 +644,22 @@ func (s *AuthService) Logout() error {
 		_ = s.revokeToken(ctx, refreshToken)
 		cancel()
 	}
-	return s.clearSession()
+	return s.clearSessionIfEpoch(epoch, true)
 }
 
 func (s *AuthService) clearSession() error {
+	return s.clearSessionIfEpoch(0, false)
+}
+
+func (s *AuthService) clearSessionIfEpoch(expectedEpoch uint64, checkEpoch bool) error {
 	var err error
 	s.persistMu.Lock()
 	s.mu.Lock()
+	if checkEpoch && s.sessionEpoch != expectedEpoch {
+		s.mu.Unlock()
+		s.persistMu.Unlock()
+		return nil
+	}
 	s.session = storage.AuthSession{}
 	s.sessionEpoch++
 	s.pending = nil
@@ -718,7 +732,10 @@ func (s *AuthService) postTokenFormTo(ctx context.Context, endpointPath string, 
 }
 
 func (s *AuthService) revokeToken(ctx context.Context, token string) error {
-	form := url.Values{"token": {token}}
+	form := url.Values{
+		"token":     {token},
+		"client_id": {shiguangClientID},
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.authOrigin+"/oauth/revoke", strings.NewReader(form.Encode()))
 	if err != nil {
 		return err

@@ -44,6 +44,11 @@ rm -f "$ZIP"
 ditto -c -k --keepParent "$APP" "$ZIP"
 (
   cd "$OUT"
-  shasum -a 256 "$(basename "$ZIP")" >> checksums.txt
+  name="$(basename "$ZIP")"
+  if [[ -f checksums.txt ]]; then
+    awk -v n="$name" 'substr($0, 67) != n' checksums.txt > checksums.txt.tmp || true
+    mv checksums.txt.tmp checksums.txt
+  fi
+  shasum -a 256 "$name" >> checksums.txt
 )
 echo "$ZIP"

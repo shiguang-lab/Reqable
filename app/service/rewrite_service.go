@@ -73,8 +73,11 @@ func (s *RewriteService) SetGlobalEnabled(enabled bool) (model.RewriteConfig, er
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cfg := s.engine.SetGlobalEnabled(enabled)
+	sharedPrefsMu.Lock()
 	s.prefs.RewriteEnabled = enabled
-	_ = s.store.SavePrefs(*s.prefs)
+	snap := *s.prefs
+	sharedPrefsMu.Unlock()
+	_ = s.store.SavePrefs(snap)
 	if err := s.store.SaveRewriteConfig(cfg); err != nil {
 		return cfg, err
 	}
@@ -350,6 +353,36 @@ type MCPFolderView struct {
 	ID    string              `json:"id"`
 	Name  string              `json:"name"`
 	Items []model.RewriteRule `json:"items"`
+}
+
+func (s *RewriteService) ValidateExternalRule(rule model.RewriteRule) error {
+	if rule.Action.Body.Type != model.RewriteBodyBinary {
+		return nil
+	}
+	payload := strings.TrimSpace(rule.Action.Body.Payload)
+	if payload == "" {
+		return nil
+	}
+	if s.store == nil || strings.TrimSpace(s.store.DataDir()) == "" {
+		return fmt.Errorf("external rewrite rules may not reference local binary files")
+	}
+	allowedRoot := filepath.Clean(filepath.Join(s.store.DataDir(), "rewrite-bodies"))
+	if resolvedRoot, err := filepath.EvalSymlinks(allowedRoot); err == nil {
+		allowedRoot = resolvedRoot
+	}
+	absPayload, err := filepath.Abs(payload)
+	if err != nil {
+		return fmt.Errorf("invalid rewrite body file path")
+	}
+	resolvedPayload, err := filepath.EvalSymlinks(absPayload)
+	if err != nil {
+		return fmt.Errorf("external rewrite body file must exist inside rewrite-bodies")
+	}
+	rel, err := filepath.Rel(allowedRoot, resolvedPayload)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("external rewrite rules may only reference files inside rewrite-bodies")
+	}
+	return nil
 }
 
 // StageRewriteBodyFile persists a dropped body file inside the app data directory

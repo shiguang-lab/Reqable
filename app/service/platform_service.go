@@ -256,11 +256,11 @@ func (s *PlatformService) launchFirefox(proxyURL string) error {
 		return err
 	}
 	prefs := fmt.Sprintf(`user_pref("network.proxy.type", 1);
-user_pref("network.proxy.http", "%s");
+user_pref("network.proxy.http", %q);
 user_pref("network.proxy.http_port", %s);
-user_pref("network.proxy.ssl", "%s");
+user_pref("network.proxy.ssl", %q);
 user_pref("network.proxy.ssl_port", %s);
-user_pref("network.proxy.socks", "%s");
+user_pref("network.proxy.socks", %q);
 user_pref("network.proxy.socks_port", %s);
 user_pref("network.proxy.no_proxies_on", "");
 `, parsed.Hostname(), port, parsed.Hostname(), port, parsed.Hostname(), port)
@@ -309,7 +309,15 @@ func (s *PlatformService) OpenTerminal(proxyURL, caPath string) error {
 	case "linux":
 		return exec.Command("x-terminal-emulator", "-e", "sh", "-c", exports+"; exec bash").Start()
 	case "windows":
-		return exec.Command("cmd", "/c", "start", "cmd", "/K", strings.ReplaceAll(exports, "; ", " && ")).Start()
+		cmd := exec.Command("cmd", "/c", "start", "cmd.exe")
+		cmd.Env = append(os.Environ(),
+			"HTTP_PROXY="+proxyURL, "HTTPS_PROXY="+proxyURL,
+			"http_proxy="+proxyURL, "https_proxy="+proxyURL,
+			"ALL_PROXY="+proxyURL,
+			"NODE_EXTRA_CA_CERTS="+caPath,
+			"REQUESTS_CA_BUNDLE="+caPath,
+		)
+		return cmd.Start()
 	default:
 		return fmt.Errorf("unsupported platform: %s", runtime.GOOS)
 	}

@@ -56,6 +56,7 @@ const KEY_LABELS: Record<string, string> = {
   'report.server': '本地报告服务器（Report Server）',
   'mcp.write': 'MCP 写入控制工具',
   'mcp.full': 'MCP 全量自动化工具',
+  'cloud.sync': '云同步',
   'subscription.upgrade': '订阅升级',
 };
 
@@ -209,6 +210,57 @@ function pickPlan(plans: BillingPlan[], tier: PaidTier, cycle?: string): Billing
   );
 }
 
+const PLAN_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedPlans: BillingPlan[] | null = null;
+let cachedPlansAt = 0;
+let inflightPlans: Promise<BillingPlan[] | null> | null = null;
+
+/** Silently warms the billing plan cache on startup so opening UpgradeModal never flickers. */
+export function preloadBillingPlans(): Promise<BillingPlan[] | null> {
+  if (cachedPlans && Date.now() - cachedPlansAt < PLAN_CACHE_TTL_MS) {
+    return Promise.resolve(cachedPlans);
+  }
+  if (inflightPlans) return inflightPlans;
+  inflightPlans = api
+    .listBillingPlans()
+    .then((list) => {
+      if (!Array.isArray(list)) return null;
+      const activePlans = list.filter((p) => p.active && (p.tier === 'pro' || p.tier === 'ultra'));
+      if (activePlans.length === 0) return null;
+      cachedPlans = activePlans;
+      cachedPlansAt = Date.now();
+      return activePlans;
+    })
+    .catch(() => null)
+    .finally(() => {
+      inflightPlans = null;
+    });
+  return inflightPlans;
+}
+
+function plansEqual(a: BillingPlan[], b: BillingPlan[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.productId !== y.productId ||
+      x.tier !== y.tier ||
+      x.billingCycle !== y.billingCycle ||
+      x.priceCents !== y.priceCents ||
+      x.currency !== y.currency ||
+      x.durationDays !== y.durationDays ||
+      x.maxDevices !== y.maxDevices ||
+      x.name !== y.name ||
+      x.active !== y.active
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export const UpgradeModal: React.FC = () => {
   const prompt = useAppStore((s) => s.upgradePrompt);
   const close = useAppStore((s) => s.closeUpgradePrompt);
@@ -218,8 +270,22 @@ export const UpgradeModal: React.FC = () => {
   const showToast = useAppStore((s) => s.showToast);
   const refreshEntitlementSnapshot = useAppStore((s) => s.refreshEntitlementSnapshot);
 
+  const initialPlans = cachedPlans ?? BILLING_PLANS;
   const [selectedTier, setSelectedTier] = useState<PaidTier>('pro');
-  const [selectedPlanId, setSelectedPlanId] = useState(BILLING_PLANS[0].id);
+  const [plans, setPlans] = useState<BillingPlan[]>(initialPlans);
+  const [selectedPlanId, setSelectedPlanId] = useState(initialPlans[0].id);
+
+  useEffect(() => {
+    if (!prompt) return;
+    let active = true;
+    void preloadBillingPlans().then((activePlans) => {
+      if (!active || !activePlans) return;
+      setPlans((prev) => (plansEqual(prev, activePlans) ? prev : activePlans));
+    });
+    return () => {
+      active = false;
+    };
+  }, [prompt]);
   const [creatingOrder, setCreatingOrder] = useState(false);
   const [pendingOrder, setPendingOrder] = useState<BillingOrder | null>(null);
   const [checkingOrder, setCheckingOrder] = useState(false);
@@ -229,18 +295,18 @@ export const UpgradeModal: React.FC = () => {
   const currentRank = TIER_RANK[snap.plan] ?? 0;
 
   const availableTiers = useMemo(() => {
-    const tiers = Array.from(new Set(BILLING_PLANS.map((p) => p.tier).filter((t): t is PaidTier => t === 'pro' || t === 'ultra')));
+    const tiers = Array.from(new Set(plans.map((p) => p.tier).filter((t): t is PaidTier => t === 'pro' || t === 'ultra')));
     return tiers
       .filter((tier) => TIER_RANK[tier] >= requiredRank && TIER_RANK[tier] >= currentRank)
       .sort((a, b) => TIER_RANK[a] - TIER_RANK[b]);
-  }, [requiredRank, currentRank]);
+  }, [plans, requiredRank, currentRank]);
 
   const tierPlans = useMemo(
-    () => BILLING_PLANS.filter((p) => p.tier === selectedTier).sort((a, b) => cycleRank(a) - cycleRank(b)),
-    [selectedTier]
+    () => plans.filter((p) => p.tier === selectedTier).sort((a, b) => cycleRank(a) - cycleRank(b)),
+    [plans, selectedTier]
   );
 
-  const selectedPlan = BILLING_PLANS.find((p) => p.id === selectedPlanId) || tierPlans[0];
+  const selectedPlan = plans.find((p) => p.id === selectedPlanId) || tierPlans[0];
   const benefits = TIER_BENEFITS[selectedTier];
 
   useEffect(() => {
@@ -255,15 +321,34 @@ export const UpgradeModal: React.FC = () => {
       availableTiers[0] ||
       'pro';
     setSelectedTier(nextTier);
-    const preferred = pickPlan(BILLING_PLANS, nextTier);
+    const preferred = pickPlan(plans, nextTier);
     if (preferred) setSelectedPlanId(preferred.id);
-  }, [prompt, availableTiers]);
+    // Reset only when a new upgrade prompt opens — never wipe pendingOrder on background plan/entitlement updates.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [prompt]);
 
-  const applyOrder = async (latest: BillingOrder, announce: boolean) => {
+  useEffect(() => {
+    if (!prompt || availableTiers.length === 0) return;
+    if (!availableTiers.includes(selectedTier)) {
+      const nextTier = availableTiers[0];
+      setSelectedTier(nextTier);
+      const preferred = pickPlan(plans, nextTier);
+      if (preferred) setSelectedPlanId(preferred.id);
+      return;
+    }
+    if (!plans.some((p) => p.id === selectedPlanId && p.tier === selectedTier)) {
+      const preferred = pickPlan(plans, selectedTier);
+      if (preferred) setSelectedPlanId(preferred.id);
+    }
+  }, [prompt, plans, availableTiers, selectedTier, selectedPlanId]);
+
+  const applyOrder = async (latest: BillingOrder, announce: boolean, isCancelled?: () => boolean) => {
+    if (isCancelled?.()) return;
     setPendingOrder(latest);
-    if (latest.status === 'paid') {
+    if (String(latest.status || '').toLowerCase() === 'paid') {
       await api.refreshAuthUserInfo();
       await refreshEntitlementSnapshot();
+      if (isCancelled?.()) return;
       showToast('订阅已激活');
       close();
       return;
@@ -278,15 +363,21 @@ export const UpgradeModal: React.FC = () => {
   }, [prompt, selectedTier]);
 
   useEffect(() => {
-    if (!pendingOrder || pendingOrder.status === 'paid') return;
+    const terminal = new Set(['paid', 'expired', 'canceled', 'cancelled', 'failed', 'refunded']);
+    if (!prompt || !pendingOrder || terminal.has(String(pendingOrder.status || '').toLowerCase())) return;
+    let cancelled = false;
+    const orderId = pendingOrder.id;
     const timer = window.setInterval(() => {
       void api
-        .getBillingOrder(pendingOrder.id)
-        .then((latest) => applyOrder(latest, false))
+        .getBillingOrder(orderId)
+        .then((latest) => applyOrder(latest, false, () => cancelled))
         .catch(() => undefined);
     }, 2500);
-    return () => window.clearInterval(timer);
-  }, [pendingOrder?.id, pendingOrder?.status]);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [prompt, pendingOrder?.id, pendingOrder?.status]);
 
   if (!prompt) return null;
 
@@ -297,7 +388,7 @@ export const UpgradeModal: React.FC = () => {
   const selectTier = (tier: PaidTier) => {
     const cycle = selectedPlan?.billingCycle;
     setSelectedTier(tier);
-    const next = pickPlan(BILLING_PLANS, tier, cycle);
+    const next = pickPlan(plans, tier, cycle);
     if (next) setSelectedPlanId(next.id);
   };
 
@@ -545,7 +636,7 @@ export const UpgradeModal: React.FC = () => {
                 <Box
                   component="button"
                   type="button"
-                  onClick={() => void api.openExternalURL('https://askable.com/terms')}
+                  onClick={() => void api.openExternalURL('https://shiguanglab.com/terms')}
                   sx={{
                     display: 'inline',
                     border: 0,
@@ -578,6 +669,9 @@ export const UpgradeModal: React.FC = () => {
               >
                 <Box sx={{ color: 'var(--text-primary)', fontWeight: 600, mb: '4px' }}>订单待支付</Box>
                 订单号 {pendingOrder.id} · ¥{formatYuan(pendingOrder.amountCents)} · 状态 {pendingOrder.status}
+                <Box sx={{ mt: '4px', fontSize: 12, color: 'var(--text-muted)' }}>
+                  当前客户端尚未返回付款二维码或支付链接，请在拾光账户页完成支付后点击「刷新状态」。
+                </Box>
                 <Box sx={{ mt: '8px' }}>
                   <ButtonBase
                     type="button"

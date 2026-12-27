@@ -2,8 +2,10 @@ package storage
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -47,7 +49,7 @@ func OpenCaptureWAL(path string) (*CaptureWAL, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -59,6 +61,30 @@ func OpenCaptureWAL(path string) (*CaptureWAL, error) {
 }
 
 // Path returns the filesystem path of the WAL file.
+const maxWALLineBytes = 32 << 20
+
+func readBoundedLine(br *bufio.Reader, maxBytes int) ([]byte, bool, error) {
+	var buf []byte
+	oversized := false
+	for {
+		chunk, isPrefix, err := br.ReadLine()
+		if len(chunk) > 0 && !oversized {
+			if len(buf)+len(chunk) > maxBytes {
+				oversized = true
+				buf = nil
+			} else {
+				buf = append(buf, chunk...)
+			}
+		}
+		if err != nil {
+			return buf, oversized, err
+		}
+		if !isPrefix {
+			return buf, oversized, nil
+		}
+	}
+}
+
 func (w *CaptureWAL) Path() string {
 	return w.path
 }
@@ -121,58 +147,57 @@ func ReadWALFile(path string) ([]*model.TrafficRecord, map[string]string, int, e
 	}
 	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
+	br := bufio.NewReaderSize(f, 64*1024)
 
 	byID := make(map[string]*model.TrafficRecord)
 	order := make([]string, 0)
 	appIcons := make(map[string]string)
 	lines := 0
 
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
+	for {
+		line, oversized, readErr := readBoundedLine(br, maxWALLineBytes)
+		line = bytes.TrimSpace(line)
+		if !oversized && len(line) > 0 {
+			lines++
+			var ent walEntry
+			if err := json.Unmarshal(line, &ent); err == nil {
+				switch ent.Op {
+				case walOpClear:
+					clear(byID)
+					order = order[:0]
+				case walOpIcon:
+					if ent.IconKey != "" && ent.AppIcon != "" {
+						appIcons[ent.IconKey] = ent.AppIcon
+					}
+				case walOpDelete:
+					for _, id := range ent.IDs {
+						delete(byID, id)
+					}
+				case walOpUpsert:
+					rec := ent.Record
+					if rec != nil && rec.ID != "" {
+						rec.BlobOffset = ent.BlobOffset
+						rec.BlobLength = ent.BlobLength
+						if len(ent.ReqBody) > 0 {
+							rec.ReqBody = ent.ReqBody
+						} else if rec.BlobLength == 0 && !rec.ReqIsBinary && rec.ReqBodyText != "" {
+							rec.ReqBody = []byte(rec.ReqBodyText)
+						}
+						normalizeLoadedRecord(rec, appIcons)
+						if _, exists := byID[rec.ID]; !exists {
+							order = append(order, rec.ID)
+						}
+						byID[rec.ID] = rec
+					}
+				}
+			}
 		}
-		lines++
-		var ent walEntry
-		if err := json.Unmarshal(line, &ent); err != nil {
-			// Skip a truncated/corrupt trailing line rather than losing history.
-			continue
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return nil, nil, lines, readErr
 		}
-		switch ent.Op {
-		case walOpClear:
-			clear(byID)
-			order = order[:0]
-		case walOpIcon:
-			if ent.IconKey != "" && ent.AppIcon != "" {
-				appIcons[ent.IconKey] = ent.AppIcon
-			}
-		case walOpDelete:
-			for _, id := range ent.IDs {
-				delete(byID, id)
-			}
-		case walOpUpsert:
-			rec := ent.Record
-			if rec == nil || rec.ID == "" {
-				continue
-			}
-			rec.BlobOffset = ent.BlobOffset
-			rec.BlobLength = ent.BlobLength
-			if len(ent.ReqBody) > 0 {
-				rec.ReqBody = ent.ReqBody
-			} else if rec.BlobLength == 0 && !rec.ReqIsBinary && rec.ReqBodyText != "" {
-				rec.ReqBody = []byte(rec.ReqBodyText)
-			}
-			normalizeLoadedRecord(rec, appIcons)
-			if _, exists := byID[rec.ID]; !exists {
-				order = append(order, rec.ID)
-			}
-			byID[rec.ID] = rec
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, nil, lines, err
 	}
 
 	records := make([]*model.TrafficRecord, 0, len(byID))
@@ -329,7 +354,7 @@ func (w *CaptureWAL) Compact(records []*model.TrafficRecord, appIcons map[string
 	}
 
 	tmpPath := w.path + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o644)
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
 	}
@@ -383,7 +408,11 @@ func (w *CaptureWAL) Compact(records []*model.TrafficRecord, appIcons map[string
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	_ = f.Close()
+	_ = f.Sync()
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
 
 	if w.file != nil {
 		_ = w.file.Close()
@@ -393,7 +422,7 @@ func (w *CaptureWAL) Compact(records []*model.TrafficRecord, appIcons map[string
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	reopened, err := os.OpenFile(w.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
+	reopened, err := os.OpenFile(w.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}

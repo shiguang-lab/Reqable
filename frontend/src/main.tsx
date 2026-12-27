@@ -8,6 +8,7 @@ import { askableTheme } from './designsystem/theme';
 import App from './App';
 import { api } from './services/api';
 import { DetailWindow } from './components/devtools/DetailWindow';
+import { QrWindow } from './components/devtools/QrWindow';
 import { SettingsWindow } from './components/devtools/SettingsWindow';
 import { ToolWindow } from './components/devtools/toolbox/ToolWindow';
 
@@ -17,6 +18,8 @@ const detailWindowId =
   windowMode === 'detail' ? bootParams.get('id')?.trim() || '' : '';
 const toolWindowId =
   windowMode === 'tool' ? bootParams.get('tool')?.trim() || 'base64' : '';
+const qrWindowUrl =
+  windowMode === 'qrcode' ? bootParams.get('url') || '' : null;
 const isSettingsWindow = windowMode === 'settings';
 
 class RootErrorBoundary extends React.Component<
@@ -45,7 +48,11 @@ class RootErrorBoundary extends React.Component<
 window.addEventListener('error', (ev) => {
   const root = document.getElementById('root');
   if (root && !root.innerText.trim()) {
-    root.innerHTML = `<pre style="padding:24px;color:#fca5a5">${ev.message}</pre>`;
+    const pre = document.createElement('pre');
+    pre.style.padding = '24px';
+    pre.style.color = '#fca5a5';
+    pre.textContent = ev.message || 'Unknown error';
+    root.replaceChildren(pre);
   }
   void api.reportClientError(ev.message || 'frontend error', ev.error?.stack || '');
 });
@@ -65,6 +72,8 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
             <DetailWindow recordId={detailWindowId} />
           ) : toolWindowId ? (
             <ToolWindow toolId={toolWindowId} />
+          ) : qrWindowUrl !== null ? (
+            <QrWindow initialUrl={qrWindowUrl} />
           ) : isSettingsWindow ? (
             <SettingsWindow />
           ) : (
