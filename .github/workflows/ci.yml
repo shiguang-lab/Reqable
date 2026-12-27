@@ -19,7 +19,7 @@ jobs:
           node-version: "22"
       - run: npm install
       - run: npx tsc --noEmit
-      - run: npx --yes vitest run
+      - run: npx vitest run
 
   go:
     runs-on: macos-latest

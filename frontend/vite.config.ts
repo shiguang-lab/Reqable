@@ -16,15 +16,17 @@ export default defineConfig({
     outDir: 'dist',
     emptyOutDir: true,
     chunkSizeWarningLimit: 900,
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        manualChunks(id) {
-          if (!id.includes('node_modules')) return;
-          if (id.includes('@codemirror') || id.includes('/codemirror/')) return 'codemirror-vendor';
-          if (id.includes('@mui/') || id.includes('@emotion/')) return 'mui-vendor';
-          if (id.includes('lucide-react')) return 'icons-vendor';
-          if (id.includes('@tanstack/')) return 'table-vendor';
-          if (id.includes('/react/') || id.includes('/react-dom/')) return 'react-vendor';
+        codeSplitting: {
+          groups: [
+            { name: 'codemirror-vendor', test: /node_modules[\\/](@codemirror|codemirror)[\\/]/, priority: 30 },
+            { name: 'mui-vendor', test: /node_modules[\\/](@mui|@emotion)[\\/]/, priority: 25 },
+            { name: 'icons-vendor', test: /node_modules[\\/]lucide-react[\\/]/, priority: 20 },
+            { name: 'table-vendor', test: /node_modules[\\/]@tanstack[\\/]/, priority: 20 },
+            { name: 'react-vendor', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/, priority: 20 },
+            { name: 'devtools-modals', test: /src[\\/]components[\\/]devtools[\\/].*(Modal|Modals|SettingsWindow)\.tsx$/, priority: 10 },
+          ],
         },
       },
     },
