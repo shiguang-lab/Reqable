@@ -42,7 +42,7 @@ func (s *Server) registerAskableExtraTools() {
 
 	s.register(Tool{
 		Name:        "proxy_set_secondary",
-		Description: "Configure or clear the upstream secondary proxy URL (e.g. http://127.0.0.1:8888 or socks5://127.0.0.1:1080).",
+		Description: "Configure or clear the upstream secondary proxy URL (e.g. http://127.0.0.1:8888 or socks5://127.0.0.1:1080) to chain all proxied traffic. For remapping one domain to another host use `capture_mirror_save_rule`.",
 		InputSchema: objSchema(map[string]any{
 			"url": map[string]any{"type": "string", "description": "Upstream proxy URL, or empty string to disable."},
 		}, []string{"url"}),
@@ -50,7 +50,7 @@ func (s *Server) registerAskableExtraTools() {
 
 	s.register(Tool{
 		Name:        "proxy_set_ssl_bypass",
-		Description: "Set the list of host patterns that bypass SSL MITM decryption.",
+		Description: "Set host patterns that skip HTTPS TLS decryption (use for cert-pinned apps or hosts failing MITM). To block/suspend connections use `capture_gateway_save_rule`.",
 		InputSchema: objSchema(map[string]any{
 			"hosts": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 		}, []string{"hosts"}),
@@ -143,9 +143,32 @@ func (s *Server) registerAskableExtraTools() {
 
 	s.register(Tool{
 		Name:        "capture_gateway_save_rule",
-		Description: "Create or update a Gateway rule.",
+		Description: "Create or update a connection-level Gateway rule (allow/bypass/block/suspend matching hosts/IPs, Ultra). Do NOT use for returning custom HTTP error JSON (use `capture_rewrite_create`) or skipping TLS decryption only (prefer `proxy_set_ssl_bypass`).",
 		InputSchema: objSchema(map[string]any{
-			"rule": map[string]any{"type": "object"},
+			"rule": map[string]any{
+				"type":     "object",
+				"required": []string{"name", "action"},
+				"properties": map[string]any{
+					"id":        map[string]any{"type": "string", "description": "Existing rule ID when updating."},
+					"name":      map[string]any{"type": "string"},
+					"folder":    map[string]any{"type": "string"},
+					"enabled":   map[string]any{"type": "boolean"},
+					"layer":     map[string]any{"type": "string", "enum": []string{"L4", "L7"}},
+					"action":    map[string]any{"type": "string", "enum": []string{"allow", "bypass", "block", "block_in", "suspend", "suspend_in"}},
+					"matchType": map[string]any{"type": "string", "enum": []string{"domain", "ip"}},
+					"entries": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"enabled": map[string]any{"type": "boolean"},
+								"host":    map[string]any{"type": "string", "description": "Domain or IP pattern (wildcards * and ?)."},
+								"port":    map[string]any{"type": "string", "description": "Optional port filter."},
+							},
+						},
+					},
+				},
+			},
 		}, []string{"rule"}),
 	}, s.handleGatewaySaveRule)
 
@@ -173,9 +196,23 @@ func (s *Server) registerAskableExtraTools() {
 
 	s.register(Tool{
 		Name:        "capture_mirror_save_rule",
-		Description: "Create or update a Mirror rule.",
+		Description: "Create or update a Mirror rule to map an entire domain to another upstream host (e.g. prod -> staging, Ultra). Prefer this over `capture_rewrite_create` redirect for whole-domain switching; use `proxy_set_secondary` to route all traffic through an upstream proxy.",
 		InputSchema: objSchema(map[string]any{
-			"rule": map[string]any{"type": "object"},
+			"rule": map[string]any{
+				"type":     "object",
+				"required": []string{"domain", "target"},
+				"properties": map[string]any{
+					"id":         map[string]any{"type": "string", "description": "Existing rule ID when updating."},
+					"name":       map[string]any{"type": "string"},
+					"folder":     map[string]any{"type": "string"},
+					"enabled":    map[string]any{"type": "boolean"},
+					"domain":     map[string]any{"type": "string", "description": "Matched source domain (wildcards * and ?)."},
+					"target":     map[string]any{"type": "string", "description": "Target upstream host."},
+					"hostHeader": map[string]any{"type": "string", "enum": []string{"preserve", "connect", "mirror"}},
+					"sni":        map[string]any{"type": "string", "enum": []string{"preserve", "connect", "mirror"}},
+					"certCN":     map[string]any{"type": "string", "enum": []string{"preserve", "connect", "mirror"}},
+				},
+			},
 		}, []string{"rule"}),
 	}, s.handleMirrorSaveRule)
 
@@ -212,17 +249,31 @@ func (s *Server) registerAskableExtraTools() {
 
 	s.register(Tool{
 		Name:        "capture_ssl_proxy_set_config",
-		Description: "Update SSL proxy profiles and active profile ID.",
+		Description: "Update SSL proxy interception/bypass profiles and active profile ID (Ultra). For quick host bypass list updates you can also use `proxy_set_ssl_bypass`.",
 		InputSchema: objSchema(map[string]any{
 			"activeProfileId": map[string]any{"type": "string"},
-			"profiles":        map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+			"profiles": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type":     "object",
+					"required": []string{"id", "name", "mode", "rules"},
+					"properties": map[string]any{
+						"id":                map[string]any{"type": "string"},
+						"name":              map[string]any{"type": "string"},
+						"mode":              map[string]any{"type": "string", "enum": []string{"intercept", "bypass"}},
+						"rules":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Domain patterns (wildcards * and ?)."},
+						"hideBypassTraffic": map[string]any{"type": "boolean"},
+						"locked":            map[string]any{"type": "boolean"},
+					},
+				},
+			},
 		}, nil),
 	}, s.handleSSLProxySetConfig)
 
 	// REST Execution & History
 	s.register(Tool{
 		Name:        "rest_http_send",
-		Description: "Execute an HTTP request directly and return status, headers, body, and timing.",
+		Description: "EXECUTE an HTTP request immediately and return status, headers, body, and timing. Use this when you need the actual response. Do NOT confuse with `rest_http_create_from_url`/`rest_http_create_from_curl` (open UI tab only) or `collection_api_create` (save to collection only).",
 		InputSchema: objSchema(map[string]any{
 			"method":    map[string]any{"type": "string", "description": "HTTP method (default GET)."},
 			"url":       map[string]any{"type": "string", "description": "Target URL."},

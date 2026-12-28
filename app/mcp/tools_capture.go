@@ -21,11 +21,11 @@ func (s *Server) registerCaptureTools() {
 
 	s.register(Tool{
 		Name:        "proxy_set",
-		Description: "Configure the proxy for Askable, such as turning on/off the system proxy.",
+		Description: "Toggle OS system proxy override ONLY (`overrideSystem`). To start/stop the proxy listener use `proxy_start`/`proxy_stop`; for listen port use `proxy_set_port`; for upstream proxy chain use `proxy_set_secondary`; for TLS decryption bypass use `proxy_set_ssl_bypass`.",
 		InputSchema: objSchema(map[string]any{
 			"overrideSystem": map[string]any{
 				"type":        "boolean",
-				"description": "Whether to override the system proxy settings.",
+				"description": "Whether to enable or disable the OS system proxy override.",
 			},
 		}, []string{"overrideSystem"}),
 	}, s.handleProxySet)
@@ -77,7 +77,7 @@ func (s *Server) registerCaptureTools() {
 
 	s.register(Tool{
 		Name:        "capture_record_compose",
-		Description: "Compose a completed record into a new HTTP or WebSocket tab in Askable and return the created API ID.",
+		Description: "Open a captured record in a new REST HTTP or WebSocket UI tab (does NOT execute the request). Use `rest_http_send` to execute and read a response, or `capture_record_collection_add` to save permanently into a collection.",
 		InputSchema: objSchema(map[string]any{
 			"tabId": map[string]any{"type": "string", "description": "The ID of the capture tab."},
 			"id":    map[string]any{"type": "integer", "description": "Numeric record ID."},
@@ -86,7 +86,7 @@ func (s *Server) registerCaptureTools() {
 
 	s.register(Tool{
 		Name:        "capture_record_collection_add",
-		Description: "Add a completed record to an existing collection in Askable and return the created API details.",
+		Description: "Persist a captured record into an existing API collection (does NOT execute the request or open a tab). Use `capture_record_compose` to open a UI tab or `rest_http_send` to execute directly.",
 		InputSchema: objSchema(map[string]any{
 			"tabId":        map[string]any{"type": "string", "description": "The ID of the capture tab."},
 			"id":           map[string]any{"type": "integer", "description": "Numeric record ID."},
@@ -121,7 +121,7 @@ func (s *Server) registerCaptureTools() {
 
 	s.register(Tool{
 		Name:        "capture_breakpoint_create",
-		Description: "Create a new Askable breakpoint for matching HTTP requests or responses and return the created breakpoint.",
+		Description: "Create a manual interactive breakpoint that pauses matching HTTP requests/responses for human inspection and one-off editing (Ultra). Do NOT use this for API mocking or automatic edits — use `capture_rewrite_create` instead.",
 		InputSchema: objSchema(map[string]any{
 			"name":              map[string]any{"type": "string", "description": "Breakpoint display name."},
 			"url":               map[string]any{"type": "string", "description": "URL pattern to match."},
@@ -135,7 +135,7 @@ func (s *Server) registerCaptureTools() {
 
 	s.register(Tool{
 		Name:        "capture_breakpoint_update",
-		Description: "Update an existing breakpoint by ID.",
+		Description: "Update an existing manual breakpoint by ID (Ultra). For automated mocking or static edits use `capture_rewrite_update`.",
 		InputSchema: objSchema(map[string]any{
 			"id":                map[string]any{"type": "string", "description": "Breakpoint rule ID."},
 			"name":              map[string]any{"type": "string"},
@@ -181,28 +181,28 @@ func (s *Server) registerCaptureTools() {
 
 	s.register(Tool{
 		Name:        "capture_rewrite_create",
-		Description: "Create a new Askable rewrite rule and return the created rewrite.",
+		Description: "PREFERRED tool for API mocking, static responses, changing HTTP status/headers/body, query params, or single-URL redirects (Pro+). Use this FIRST instead of `capture_script_create` or `capture_breakpoint_create`. For whole-domain host remapping (e.g. prod->staging) prefer `capture_mirror_save_rule`. Static mock example: action={\"type\":2,\"statusLineEnabled\":true,\"code\":200,\"statusText\":\"OK\",\"headersEnabled\":true,\"headers\":[{\"key\":\"Content-Type\",\"value\":\"application/json\"}],\"bodyEnabled\":true,\"body\":{\"type\":1,\"payload\":\"{\\\"ok\\\":true}\"}}.",
 		InputSchema: objSchema(map[string]any{
-			"name":     map[string]any{"type": "string"},
-			"url":      map[string]any{"type": "string"},
-			"method":   map[string]any{"type": "string"},
-			"wildcard": map[string]any{"type": "boolean"},
-			"folderId": map[string]any{"type": "string"},
-			"action":   map[string]any{"type": "object"},
+			"name":     map[string]any{"type": "string", "description": "Rule display name."},
+			"url":      map[string]any{"type": "string", "description": "URL match pattern (e.g. https://api.example.com/v1/user*)."},
+			"method":   map[string]any{"type": "string", "description": "Optional HTTP method filter (empty matches all)."},
+			"wildcard": map[string]any{"type": "boolean", "description": "Use wildcard matching for url (default true)."},
+			"folderId": map[string]any{"type": "string", "description": "Optional rewrite folder ID."},
+			"action":   rewriteActionSchema(),
 		}, []string{"name", "url", "action"}),
 	}, s.handleRewriteCreate)
 
 	s.register(Tool{
 		Name:        "capture_rewrite_update",
-		Description: "Update an existing rewrite by ID.",
+		Description: "Update an existing rewrite rule by ID (Pro+). Preferred for API mocks, static status/header/body changes, and single-URL redirects.",
 		InputSchema: objSchema(map[string]any{
-			"id":        map[string]any{"type": "string"},
+			"id":        map[string]any{"type": "string", "description": "Rewrite rule ID."},
 			"name":      map[string]any{"type": "string"},
 			"url":       map[string]any{"type": "string"},
 			"method":    map[string]any{"type": "string"},
 			"wildcard":  map[string]any{"type": "boolean"},
 			"isEnabled": map[string]any{"type": "boolean"},
-			"action":    map[string]any{"type": "object"},
+			"action":    rewriteActionSchema(),
 		}, []string{"id", "isEnabled", "name", "url", "action"}),
 	}, s.handleRewriteUpdate)
 
@@ -239,7 +239,7 @@ func (s *Server) registerCaptureTools() {
 
 	s.register(Tool{
 		Name:        "capture_script_create",
-		Description: "Create a new Askable Python script rule for matching traffic and return the created script. Call `script_framework` and `script_template` before generating script code.",
+		Description: "Create a Python script rule for DYNAMIC traffic logic only (Ultra): conditional branching, computed fields, signing, or stateful mocking. Do NOT use for static API mocks, fixed status/header/body replacement, or URL redirects — use `capture_rewrite_create` FIRST instead. Call `script_framework` and `script_template` before generating script code.",
 		InputSchema: objSchema(map[string]any{
 			"name":     map[string]any{"type": "string"},
 			"url":      map[string]any{"type": "string"},
@@ -252,7 +252,7 @@ func (s *Server) registerCaptureTools() {
 
 	s.register(Tool{
 		Name:        "capture_script_update",
-		Description: "Update an existing script by ID.",
+		Description: "Update an existing Python script rule by ID (Ultra). For static mocks/headers/bodies/redirects prefer `capture_rewrite_update`.",
 		InputSchema: objSchema(map[string]any{
 			"id":        map[string]any{"type": "string"},
 			"name":      map[string]any{"type": "string"},
@@ -283,6 +283,87 @@ func (s *Server) registerCaptureTools() {
 		Description: "Get the Askable Python script template content. Always call this tool before creating or updating script code.",
 		InputSchema: objSchema(nil, nil),
 	}, s.handleScriptTemplate)
+}
+
+func rewriteActionSchema() map[string]any {
+	return map[string]any{
+		"type":        "object",
+		"description": "Rewrite action configuration. type: 0=redirect, 1=replace_request, 2=replace_response (mock), 3=modify_request, 4=modify_response.",
+		"required":    []string{"type"},
+		"properties": map[string]any{
+			"type": map[string]any{
+				"type":        "integer",
+				"enum":        []int{0, 1, 2, 3, 4},
+				"description": "0=redirect, 1=replace_request, 2=replace_response (API mock), 3=modify_request, 4=modify_response.",
+			},
+			// Redirect (0)
+			"redirectUrl":     map[string]any{"type": "string", "description": "Target URL when type=0 (redirect)."},
+			"excludeUrl":      map[string]any{"type": "string", "description": "Optional URL pattern excluded from redirect."},
+			"excludeWildcard": map[string]any{"type": "boolean"},
+			"preserveHost":    map[string]any{"type": "boolean", "description": "Keep original Host header on redirect."},
+			// ReplaceRequest (1) & ReplaceResponse (2)
+			"requestLineEnabled": map[string]any{"type": "boolean", "description": "Replace request method/path when type=1."},
+			"statusLineEnabled":  map[string]any{"type": "boolean", "description": "Replace HTTP status code/text when type=2."},
+			"headersEnabled":     map[string]any{"type": "boolean", "description": "Replace headers when type=1 or 2."},
+			"bodyEnabled":        map[string]any{"type": "boolean", "description": "Replace body when type=1 or 2."},
+			"method":             map[string]any{"type": "string", "description": "Replacement HTTP method when requestLineEnabled=true."},
+			"path":               map[string]any{"type": "string", "description": "Replacement request path when requestLineEnabled=true."},
+			"code":               map[string]any{"type": "integer", "description": "Replacement HTTP status code (e.g. 200, 404, 500) when statusLineEnabled=true."},
+			"statusText":         map[string]any{"type": "string", "description": "Replacement status text (e.g. OK)."},
+			"headers": map[string]any{
+				"type":        "array",
+				"description": "Replacement headers when headersEnabled=true.",
+				"items": map[string]any{
+					"type":     "object",
+					"required": []string{"key", "value"},
+					"properties": map[string]any{
+						"key":      map[string]any{"type": "string"},
+						"value":    map[string]any{"type": "string"},
+						"disabled": map[string]any{"type": "boolean"},
+					},
+				},
+			},
+			"body": map[string]any{
+				"type":        "object",
+				"description": "Replacement body when bodyEnabled=true. type: 0=none, 1=text, 2=binary_file.",
+				"properties": map[string]any{
+					"type":    map[string]any{"type": "integer", "enum": []int{0, 1, 2}},
+					"payload": map[string]any{"type": "string", "description": "Body string (e.g. JSON) for type=1, or file path for type=2."},
+				},
+			},
+			// ModifyRequest (3) & ModifyResponse (4)
+			"modifies": map[string]any{
+				"type":        "array",
+				"description": "Atomic modification steps when type=3 or 4.",
+				"items": map[string]any{
+					"type":     "object",
+					"required": []string{"type", "isEnabled", "modify"},
+					"properties": map[string]any{
+						"id":        map[string]any{"type": "string"},
+						"type":      map[string]any{"type": "integer", "enum": []int{0, 1, 2, 3, 4, 5, 6}, "description": "0=body, 1=add_query, 2=modify_query, 3=remove_query, 4=add_header, 5=modify_header, 6=remove_header."},
+						"isEnabled": map[string]any{"type": "boolean"},
+						"modify": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"name":           map[string]any{"type": "string", "description": "Used by add_query(1) and add_header(4)."},
+								"value":          map[string]any{"type": "string", "description": "Used by add_query(1) and add_header(4)."},
+								"pattern":        map[string]any{"type": "string", "description": "Used by modify_body(0), modify_query(2), modify_header(5)."},
+								"replacement":    map[string]any{"type": "string", "description": "Used by modify_body(0), modify_query(2), modify_header(5)."},
+								"regex":          map[string]any{"type": "boolean"},
+								"caseSensitive":  map[string]any{"type": "boolean"},
+								"pattern1":       map[string]any{"type": "string", "description": "Used by remove_query(3) and remove_header(6)."},
+								"regex1":         map[string]any{"type": "boolean"},
+								"caseSensitive1": map[string]any{"type": "boolean"},
+								"pattern2":       map[string]any{"type": "string", "description": "Optional value pattern for remove_query(3)/remove_header(6)."},
+								"regex2":         map[string]any{"type": "boolean"},
+								"caseSensitive2": map[string]any{"type": "boolean"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
 }
 
 func (s *Server) handleTabList(_ context.Context, _ json.RawMessage) ToolCallResult {

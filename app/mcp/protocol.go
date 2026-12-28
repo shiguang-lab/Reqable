@@ -16,6 +16,15 @@ const (
 	// DefaultProtocolVersion is the MCP protocol version advertised by Askable.
 	DefaultProtocolVersion = "2024-11-05"
 	jsonRPCVersion         = "2.0"
+
+	// ServerInstructions guides MCP clients toward the optimal Askable tool when multiple features overlap.
+	ServerInstructions = "Askable MCP tool selection rules:\n" +
+		"- API mock / static response / status code / header / body change / single-URL redirect -> PREFER capture_rewrite_create FIRST (Pro+). Use action.type=2 (replace_response) with statusLineEnabled/headersEnabled/bodyEnabled and body={type:1,payload:\"...\"}; use capture_script_create (Ultra) ONLY when dynamic Python logic, branching, or state is required.\n" +
+		"- Manual interactive pause/edit of an in-flight request or response -> capture_breakpoint_create (not for automated mocks).\n" +
+		"- Whole-domain environment remap (e.g. prod host -> staging host) -> capture_mirror_save_rule (not rewrite redirect).\n" +
+		"- Connection-level allow/bypass/block/suspend -> capture_gateway_save_rule; skip HTTPS TLS decryption (cert pinning) -> proxy_set_ssl_bypass; return custom HTTP 403/500 JSON -> capture_rewrite_create.\n" +
+		"- Start/stop proxy listener -> proxy_start / proxy_stop; toggle OS system proxy ONLY -> proxy_set; chain upstream proxy -> proxy_set_secondary.\n" +
+		"- Execute an HTTP request and get its response -> rest_http_send; open a UI tab -> rest_http_create_from_url / rest_http_create_from_curl / capture_record_compose; save into a collection -> collection_api_create / capture_record_collection_add."
 )
 
 // Request represents an incoming JSON-RPC 2.0 request or notification.
@@ -165,6 +174,7 @@ func handleRPCRequest(ctx context.Context, req Request, exec Executor) *Response
 					"name":    "askable-mcp",
 					"version": version.Version,
 				},
+				"instructions": ServerInstructions,
 			},
 		}
 	case "notifications/initialized", "notifications/cancelled":

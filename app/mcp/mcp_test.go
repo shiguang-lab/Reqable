@@ -576,3 +576,56 @@ func TestMCPExportKeepsSecretsOnFreePlan(t *testing.T) {
 		t.Fatalf("free plan should not apply pro data masking: %s", raw)
 	}
 }
+
+func TestMCPToolGuidanceAndStructuredSchemas(t *testing.T) {
+	srv := NewServer(nil)
+	resp := handleRPCRequest(context.Background(), Request{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("1"),
+		Method:  "initialize",
+		Params:  json.RawMessage(`{"protocolVersion":"2024-11-05"}`),
+	}, srv)
+	if resp == nil || resp.Error != nil {
+		t.Fatalf("initialize failed: %+v", resp)
+	}
+	resMap, ok := resp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected initialize result: %T", resp.Result)
+	}
+	inst, _ := resMap["instructions"].(string)
+	if !strings.Contains(inst, "capture_rewrite_create") || !strings.Contains(inst, "capture_mirror_save_rule") {
+		t.Fatalf("expected tool-selection instructions in initialize response, got %q", inst)
+	}
+
+	tools := make(map[string]Tool)
+	for _, tool := range srv.ListTools() {
+		tools[tool.Name] = tool
+	}
+	assertNestedProps := func(toolName, path string, obj map[string]any) {
+		t.Helper()
+		props, _ := obj["properties"].(map[string]any)
+		if len(props) == 0 {
+			t.Fatalf("%s.%s must declare structured properties, got %+v", toolName, path, obj)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		field string
+	}{
+		{"capture_rewrite_create", "action"},
+		{"capture_rewrite_update", "action"},
+		{"capture_gateway_save_rule", "rule"},
+		{"capture_mirror_save_rule", "rule"},
+	} {
+		tool, ok := tools[tc.name]
+		if !ok {
+			t.Fatalf("missing tool %s", tc.name)
+		}
+		props := tool.InputSchema["properties"].(map[string]any)
+		assertNestedProps(tc.name, tc.field, props[tc.field].(map[string]any))
+	}
+	sslTool := tools["capture_ssl_proxy_set_config"]
+	sslProps := sslTool.InputSchema["properties"].(map[string]any)
+	profiles := sslProps["profiles"].(map[string]any)
+	assertNestedProps("capture_ssl_proxy_set_config", "profiles.items", profiles["items"].(map[string]any))
+}

@@ -93,7 +93,7 @@ func (s *Server) registerRestTools() {
 
 	s.register(Tool{
 		Name:        "collection_api_create",
-		Description: "Create a new API in an Askable collection from a cURL command.",
+		Description: "Save a new API into an Askable collection from a cURL command (persists only; does NOT execute or open a tab). Use `rest_http_send` to execute and get a response.",
 		InputSchema: objSchema(map[string]any{
 			"collectionId": map[string]any{"type": "string"},
 			"parentId":     map[string]any{"type": "string"},
@@ -140,7 +140,7 @@ func (s *Server) registerRestTools() {
 	// REST Tab tools
 	s.register(Tool{
 		Name:        "rest_http_create_from_url",
-		Description: "Create a new Askable HTTP API tab from a URL and a display name.",
+		Description: "Open a new HTTP API tab in the Askable UI from a URL (does NOT execute the request). Use `rest_http_send` to execute and get a response.",
 		InputSchema: objSchema(map[string]any{
 			"name": map[string]any{"type": "string"},
 			"url":  map[string]any{"type": "string"},
@@ -149,7 +149,7 @@ func (s *Server) registerRestTools() {
 
 	s.register(Tool{
 		Name:        "rest_http_create_from_curl",
-		Description: "Create a new Askable HTTP API tab from a cURL command and a display name.",
+		Description: "Open a new HTTP API tab in the Askable UI from a cURL command (does NOT execute the request). Use `rest_http_send` to execute and get a response.",
 		InputSchema: objSchema(map[string]any{
 			"name": map[string]any{"type": "string"},
 			"curl": map[string]any{"type": "string"},
