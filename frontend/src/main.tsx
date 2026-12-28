@@ -1,10 +1,11 @@
 import 'overlayscrollbars/overlayscrollbars.css';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
+import { CacheProvider } from '@emotion/react';
 import { ThemeProvider } from '@mui/material/styles';
-import { StyledEngineProvider } from '@mui/material/styles';
 import './designsystem/tokens.css';
 import { askableTheme } from './designsystem/theme';
+import { focusGatedEmotionCache } from './designsystem/hoverFocusCache';
 import App from './App';
 import { api } from './services/api';
 import { DetailWindow } from './components/devtools/DetailWindow';
@@ -45,6 +46,18 @@ class RootErrorBoundary extends React.Component<
   }
 }
 
+document.documentElement.dataset.windowFocused = 'true';
+window.addEventListener('focus', () => {
+  document.documentElement.dataset.windowFocused = 'true';
+});
+window.addEventListener('blur', () => {
+  document.documentElement.dataset.windowFocused = 'false';
+  const active = document.activeElement;
+  if (active instanceof HTMLElement && (active.tagName === 'BUTTON' || active.getAttribute('role') === 'button')) {
+    active.blur();
+  }
+});
+
 window.addEventListener('error', (ev) => {
   const root = document.getElementById('root');
   if (root && !root.innerText.trim()) {
@@ -65,7 +78,7 @@ window.addEventListener('unhandledrejection', (ev) => {
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <StyledEngineProvider injectFirst>
+    <CacheProvider value={focusGatedEmotionCache}>
       <ThemeProvider theme={askableTheme}>
         <RootErrorBoundary>
           {detailWindowId ? (
@@ -81,6 +94,6 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
           )}
         </RootErrorBoundary>
       </ThemeProvider>
-    </StyledEngineProvider>
+    </CacheProvider>
   </React.StrictMode>
 );

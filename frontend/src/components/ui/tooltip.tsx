@@ -48,6 +48,42 @@ export const Tooltip: React.FC<TooltipProps> = ({
   delayDuration,
 }) => {
   const config = React.useContext(TooltipConfigContext);
+  const isControlled = open !== undefined;
+  const [internalOpen, setInternalOpen] = React.useState(false);
+  const effectiveOpen = isControlled ? open : internalOpen;
+
+  const setOpen = React.useCallback(
+    (next: boolean) => {
+      if (!isControlled) {
+        setInternalOpen(next);
+      }
+      onOpenChange?.(next);
+    },
+    [isControlled, onOpenChange],
+  );
+
+  // Dismiss open tooltips immediately when clicking anywhere or losing window focus
+  // (e.g. opening a native secondary window like Settings where mouseleave never fires).
+  React.useEffect(() => {
+    if (!effectiveOpen) return;
+    const hide = () => setOpen(false);
+    const onVisibility = () => {
+      if (document.hidden) hide();
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') hide();
+    };
+    window.addEventListener('blur', hide);
+    window.addEventListener('pointerdown', hide, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('blur', hide);
+      window.removeEventListener('pointerdown', hide, true);
+      window.removeEventListener('keydown', onKeyDown, true);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [effectiveOpen, setOpen]);
 
   const parts = React.Children.toArray(children) as React.ReactElement[];
   const trigger = parts.find((p) => p.type === TooltipTrigger) as
@@ -68,9 +104,14 @@ export const Tooltip: React.FC<TooltipProps> = ({
       enterNextDelay={delayDuration ?? config.delayDuration}
       leaveDelay={0}
       arrow={false}
-      open={open}
-      onOpen={onOpenChange ? () => onOpenChange(true) : undefined}
-      onClose={onOpenChange ? () => onOpenChange(false) : undefined}
+      open={effectiveOpen}
+      onOpen={() => {
+        if (document.hidden || document.documentElement.dataset.windowFocused === 'false') {
+          return;
+        }
+        setOpen(true);
+      }}
+      onClose={() => setOpen(false)}
       slotProps={{
         popper: { sx: { zIndex: 1200 } },
       }}

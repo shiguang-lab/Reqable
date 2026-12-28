@@ -1175,7 +1175,11 @@ export function App() {
                 <TooltipTrigger asChild>
                   <ButtonBase
                     type="button"
-                    onClick={() => setAccountModalOpen(true)}
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      setAccountModalOpen(true);
+                    }}
+                    focusRipple={false}
                     sx={{
                       display: 'inline-flex',
                       height: '24px',
@@ -2935,8 +2939,21 @@ const RailButton: React.FC<{
     <TooltipTrigger asChild>
       <ButtonBase
         type="button"
-        onClick={onClick}
-        sx={[{ position: 'relative', display: 'inline-flex', height: '40px', width: '100%', cursor: 'pointer', alignItems: 'center', justifyContent: 'center', transition: 'background-color 150ms, border-color 150ms, color 150ms, fill 150ms, stroke 150ms' }, active ? { color: 'var(--text-primary)' } : { color: 'var(--text-secondary)', '&:hover': { backgroundColor: 'var(--bg-hover)', color: 'var(--text-primary)' } }]}
+        disableRipple
+        focusRipple={false}
+        onClick={(e) => {
+          e.currentTarget.blur();
+          onClick();
+        }}
+        sx={[
+          { position: 'relative', display: 'inline-flex', height: '40px', width: '100%', cursor: 'pointer', alignItems: 'center', justifyContent: 'center', transition: 'background-color 150ms, border-color 150ms, color 150ms, fill 150ms, stroke 150ms' },
+          active
+            ? { color: 'var(--text-primary)' }
+            : {
+                color: 'var(--text-secondary)',
+                '&:hover': { backgroundColor: 'var(--bg-hover)', color: 'var(--text-primary)' },
+              },
+        ]}
       >
         {children}
       </ButtonBase>

@@ -306,12 +306,12 @@ textarea,
   contain: layout style;
 }
 
-.askable-traffic-row:hover {
+:where(html[data-window-focused="true"]) .askable-traffic-row:hover {
   background-color: var(--bg-hover);
 }
 
 .askable-traffic-row--selected,
-.askable-traffic-row--selected:hover {
+:where(html[data-window-focused="true"]) .askable-traffic-row--selected:hover {
   background-color: var(--bg-selected);
   box-shadow: inset 2px 0 0 var(--accent);
 }
@@ -412,7 +412,7 @@ body.force-resize-cursor * {
   outline: none;
 }
 
-.askable-resizable-handle:hover {
+:where(html[data-window-focused="true"]) .askable-resizable-handle:hover {
   background: #5e5e62;
 }
 
@@ -430,9 +430,15 @@ body.force-resize-cursor * {
   transition: background-color 150ms;
 }
 
-.askable-resizable-handle:hover::before,
+:where(html[data-window-focused="true"]) .askable-resizable-handle:hover::before,
 .askable-resizable-handle[data-separator='active']::before {
   background: #8a8a8e;
+}
+
+/* Hide any in-flight MUI touch ripple when the window loses focus (e.g. secondary native window opens). */
+html[data-window-focused="false"] .MuiTouchRipple-root {
+  opacity: 0 !important;
+  transition: opacity 80ms ease !important;
 }
 
 .askable-resizable-handle::after {
