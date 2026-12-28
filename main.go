@@ -41,7 +41,7 @@ func runMCPStdio(args []string) {
 		exec = client
 	} else {
 		adaptive := mcp.NewAdaptiveExecutor(*dataDir, func() (mcp.Executor, func(), error) {
-			c, err := service.NewContainer(*dataDir)
+			c, err := service.NewContainerWithOptions(*dataDir, service.ContainerOptions{DisableAuthAutoRefresh: true})
 			if err != nil {
 				return nil, nil, fmt.Errorf("failed to initialize Askable backend for MCP: %w", err)
 			}

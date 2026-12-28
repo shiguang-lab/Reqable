@@ -65,8 +65,18 @@ type Container struct {
 	copiedDebugBlobs        map[int64][2]int64
 }
 
+// ContainerOptions controls optional background loops initialized by NewContainerWithOptions.
+type ContainerOptions struct {
+	DisableAuthAutoRefresh bool
+}
+
 // NewContainer initializes the application backend container rooted at dataDir.
 func NewContainer(dataDir string) (*Container, error) {
+	return NewContainerWithOptions(dataDir, ContainerOptions{})
+}
+
+// NewContainerWithOptions initializes the application backend container with optional flags.
+func NewContainerWithOptions(dataDir string, opts ContainerOptions) (*Container, error) {
 	store, err := storage.NewStore(dataDir)
 	if err != nil {
 		return nil, err
@@ -232,7 +242,9 @@ func NewContainer(dataDir string) (*Container, error) {
 			c.CloudService.ReconcileMCPQuotaAsync()
 		}
 	})
-	authSvc.StartAutoRefresh()
+	if !opts.DisableAuthAutoRefresh {
+		authSvc.StartAutoRefresh()
+	}
 	// Start the proxy only after entitlement clamps and the saved license are applied.
 	if prefs.ProxyEnabled || prefs.AutoStartProxy {
 		_, _ = proxySvc.Start()

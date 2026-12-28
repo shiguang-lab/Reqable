@@ -428,3 +428,91 @@ func TestRefreshUserInfoDoesNotResurrectLoggedOutSession(t *testing.T) {
 		t.Fatalf("expected persisted session to stay cleared, got %+v", onDisk)
 	}
 }
+
+func TestRefreshUserInfoReloadsRotatedSessionAcrossInstancesAndSendsUserActivity(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		refreshCount   int
+		usedTokens     []string
+		userActivities []string
+		validRefresh   = "refresh-1"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/oauth/token":
+			_ = r.ParseForm()
+			tok := r.PostForm.Get("refresh_token")
+			act := r.PostForm.Get("user_activity")
+			mu.Lock()
+			refreshCount++
+			usedTokens = append(usedTokens, tok)
+			userActivities = append(userActivities, act)
+			if tok != validRefresh {
+				mu.Unlock()
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant"})
+				return
+			}
+			validRefresh = "refresh-2"
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  makeTestJWT(`{"sub":"user-123","name":"Yan"}`),
+				"refresh_token": "refresh-2",
+				"expires_in":    900,
+			})
+		case "/oauth/userinfo":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sub":  "user-123",
+				"name": "Yan",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	store, err := storage.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	sess := storage.AuthSession{
+		AccessToken:  makeTestJWT(`{"sub":"user-123","name":"Yan"}`),
+		RefreshToken: "refresh-1",
+		ExpiresAt:    time.Now().Add(-5 * time.Minute).Unix(),
+		User:         &storage.AuthUser{Subject: "user-123", Name: "Yan"},
+	}
+	if err := store.SaveAuthSession(sess); err != nil {
+		t.Fatalf("SaveAuthSession: %v", err)
+	}
+	t.Cleanup(func() { _ = store.ClearAuthSession() })
+
+	// Simulate GUI and an --mcp process holding identical stale initial sessions.
+	gui := NewAuthService(store, nil, nil)
+	gui.authOrigin = srv.URL
+	mcpSvc := NewAuthService(store, nil, nil)
+	mcpSvc.authOrigin = srv.URL
+
+	// GUI refreshes first (interactive -> user_activity=true), rotating refresh-1 -> refresh-2.
+	if _, err := gui.RefreshUserInfo(); err != nil {
+		t.Fatalf("gui.RefreshUserInfo: %v", err)
+	}
+	// Secondary instance refreshes next; it must reload refresh-2/fresh access_token from disk
+	// instead of replaying stale refresh-1 and triggering invalid_grant family revocation.
+	if _, err := mcpSvc.RefreshUserInfo(); err != nil {
+		t.Fatalf("mcpSvc.RefreshUserInfo: %v", err)
+	}
+	if !gui.GetState().Authenticated || !mcpSvc.GetState().Authenticated {
+		t.Fatalf("both instances must remain authenticated: gui=%v mcp=%v", gui.GetState().Authenticated, mcpSvc.GetState().Authenticated)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if refreshCount != 1 {
+		t.Fatalf("expected exactly 1 token rotation across instances, got %d (tokens=%v)", refreshCount, usedTokens)
+	}
+	if len(userActivities) != 1 || userActivities[0] != "true" {
+		t.Fatalf("expected user_activity=true on interactive refresh, got %v", userActivities)
+	}
+}

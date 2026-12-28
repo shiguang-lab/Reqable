@@ -167,7 +167,7 @@ func (s *AuthService) StartAutoRefresh() {
 				return
 			default:
 			}
-			_, _ = s.RefreshUserInfo()
+			_, _ = s.refreshUserInfoWithActivity(true)
 			ticker := time.NewTicker(6 * time.Hour)
 			defer ticker.Stop()
 			for {
@@ -175,7 +175,7 @@ func (s *AuthService) StartAutoRefresh() {
 				case <-stop:
 					return
 				case <-ticker.C:
-					_, _ = s.RefreshUserInfo()
+					_, _ = s.refreshUserInfoWithActivity(false)
 				}
 			}
 		}()
@@ -521,115 +521,191 @@ func (s *AuthService) HandleCallbackURL(rawURL string) bool {
 
 // RefreshUserInfo refreshes the access token if needed and reloads the user's profile.
 func (s *AuthService) RefreshUserInfo() (AuthState, error) {
-	// Serialize refreshes so rotating single-use refresh tokens are never consumed concurrently.
+	return s.refreshUserInfoWithActivity(true)
+}
+
+func (s *AuthService) refreshUserInfoWithActivity(userActivity bool) (AuthState, error) {
+	// Serialize refreshes in-process and across Askable processes (GUI + --mcp)
+	// so single-use rotating refresh tokens are never reused concurrently.
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
 
-	s.mu.Lock()
-	sess := s.session
-	epoch := s.sessionEpoch
-	prevLic := sess.LicenseToken
-	s.mu.Unlock()
+	var (
+		outState       AuthState
+		outErr         error
+		shouldSyncLic  bool
+		syncLicToken   string
+		shouldEmit     bool
+	)
 
-	if sess.AccessToken == "" && sess.RefreshToken == "" {
-		return s.GetState(), errors.New("not authenticated")
-	}
+	run := func() error {
+		s.mu.Lock()
+		sess := s.session
+		epoch := s.sessionEpoch
+		prevLic := sess.LicenseToken
+		prevRefresh := sess.RefreshToken
+		prevAccess := sess.AccessToken
+		s.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
+		adoptedFromDisk := false
+		if s.store != nil {
+			if disk, err := s.store.LoadAuthSession(); err == nil && (disk.AccessToken != "" || disk.RefreshToken != "") {
+				newer := disk.ExpiresAt > sess.ExpiresAt ||
+					(disk.ExpiresAt == sess.ExpiresAt && (disk.RefreshToken != sess.RefreshToken || disk.AccessToken != sess.AccessToken)) ||
+					(sess.RefreshToken == "" && disk.RefreshToken != "")
+				if newer {
+					if disk.User == nil && sess.User != nil {
+						disk.User = sess.User
+					}
+					sess = disk
+					adoptedFromDisk = true
+					if disk.LicenseToken != "" && disk.LicenseToken != prevLic {
+						shouldSyncLic = true
+					}
+				}
+			}
+		}
 
-	refreshOnce := func() error {
-		tokens, err := s.refreshTokens(ctx, sess.RefreshToken)
-		if err != nil {
-			if strings.Contains(err.Error(), "invalid_grant") {
+		if sess.AccessToken == "" && sess.RefreshToken == "" {
+			outState = s.GetState()
+			outErr = errors.New("not authenticated")
+			return outErr
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		refreshOnce := func() error {
+			tokens, err := s.refreshTokens(ctx, sess.RefreshToken, userActivity)
+			if err != nil {
+				if strings.Contains(err.Error(), "invalid_grant") {
+					// Re-check disk before wiping in case another process rotated just before our call.
+					if s.store != nil {
+						if disk, loadErr := s.store.LoadAuthSession(); loadErr == nil && disk.RefreshToken != "" && disk.RefreshToken != sess.RefreshToken {
+							if disk.User == nil && sess.User != nil {
+								disk.User = sess.User
+							}
+							sess = disk
+							adoptedFromDisk = true
+							return nil
+						}
+					}
+					s.mu.Lock()
+					stale := s.sessionEpoch != epoch
+					s.mu.Unlock()
+					if !stale {
+						_ = s.clearSession()
+					}
+				}
+				return err
+			}
+			sess.AccessToken = tokens.AccessToken
+			if tokens.RefreshToken != "" {
+				sess.RefreshToken = tokens.RefreshToken
+			}
+			if tokens.LicenseToken != "" {
+				sess.LicenseToken = tokens.LicenseToken
+			}
+			sess.ExpiresAt = s.now().Add(time.Duration(tokens.ExpiresIn) * time.Second).Unix()
+			return nil
+		}
+
+		tokensRefreshed := false
+		if sess.RefreshToken != "" && (sess.AccessToken == "" || s.now().Unix()+60 >= sess.ExpiresAt) {
+			if err := refreshOnce(); err != nil {
+				outState = s.GetState()
+				outErr = err
+				return err
+			}
+			tokensRefreshed = true
+		}
+
+		user, lic, userInfoErr := s.resolveUserWithLicense(ctx, sess.AccessToken)
+		if errors.Is(userInfoErr, errUserInfoUnauthorized) {
+			if !tokensRefreshed && sess.RefreshToken != "" {
+				if err := refreshOnce(); err != nil {
+					outState = s.GetState()
+					outErr = err
+					return err
+				}
+				tokensRefreshed = true
+				user, lic, userInfoErr = s.resolveUserWithLicense(ctx, sess.AccessToken)
+			}
+			if errors.Is(userInfoErr, errUserInfoUnauthorized) {
 				s.mu.Lock()
 				stale := s.sessionEpoch != epoch
 				s.mu.Unlock()
 				if !stale {
 					_ = s.clearSession()
 				}
+				outState = s.GetState()
+				outErr = userInfoErr
+				return userInfoErr
 			}
-			return err
 		}
-		sess.AccessToken = tokens.AccessToken
-		if tokens.RefreshToken != "" {
-			sess.RefreshToken = tokens.RefreshToken
+
+		userUpdated := false
+		if userInfoErr == nil && user != nil {
+			sess.User = user
+			userUpdated = true
+		} else if sess.User == nil && user != nil {
+			// Never overwrite an existing cached profile with an incomplete JWT fallback.
+			sess.User = user
+			userUpdated = true
 		}
-		if tokens.LicenseToken != "" {
-			sess.LicenseToken = tokens.LicenseToken
+		licUpdated := false
+		if lic != "" {
+			sess.LicenseToken = lic
+			licUpdated = lic != prevLic
 		}
-		sess.ExpiresAt = s.now().Add(time.Duration(tokens.ExpiresIn) * time.Second).Unix()
-		return nil
+
+		if !adoptedFromDisk && !tokensRefreshed && !userUpdated && !licUpdated && sess.AccessToken == prevAccess && sess.RefreshToken == prevRefresh {
+			outState = s.GetState()
+			outErr = userInfoErr
+			return userInfoErr
+		}
+
+		s.persistMu.Lock()
+		s.mu.Lock()
+		if s.sessionEpoch != epoch {
+			outState = s.stateLocked()
+			s.mu.Unlock()
+			s.persistMu.Unlock()
+			return nil
+		}
+		s.session = sess
+		s.lastError = ""
+		outState = s.stateLocked()
+		s.mu.Unlock()
+		if s.store != nil && (tokensRefreshed || userUpdated || licUpdated) {
+			_ = s.store.SaveAuthSession(sess)
+		}
+		s.persistMu.Unlock()
+
+		if tokensRefreshed || licUpdated || shouldSyncLic {
+			shouldSyncLic = true
+			syncLicToken = sess.LicenseToken
+		}
+		shouldEmit = true
+		outErr = userInfoErr
+		return userInfoErr
 	}
 
-	tokensRefreshed := false
-	if sess.RefreshToken != "" && (sess.AccessToken == "" || s.now().Unix()+60 >= sess.ExpiresAt) {
-		if err := refreshOnce(); err != nil {
+	if s.store != nil {
+		if err := s.store.WithAuthRefreshLock(run); err != nil && outErr == nil {
 			return s.GetState(), err
 		}
-		tokensRefreshed = true
+	} else {
+		_ = run()
 	}
 
-	user, lic, userInfoErr := s.resolveUserWithLicense(ctx, sess.AccessToken)
-	if errors.Is(userInfoErr, errUserInfoUnauthorized) {
-		if !tokensRefreshed && sess.RefreshToken != "" {
-			if err := refreshOnce(); err != nil {
-				return s.GetState(), err
-			}
-			tokensRefreshed = true
-			user, lic, userInfoErr = s.resolveUserWithLicense(ctx, sess.AccessToken)
-		}
-		if errors.Is(userInfoErr, errUserInfoUnauthorized) {
-			s.mu.Lock()
-			stale := s.sessionEpoch != epoch
-			s.mu.Unlock()
-			if !stale {
-				_ = s.clearSession()
-			}
-			return s.GetState(), userInfoErr
-		}
+	if shouldSyncLic {
+		s.syncEntitlements(syncLicToken)
 	}
-
-	userUpdated := false
-	if userInfoErr == nil && user != nil {
-		sess.User = user
-		userUpdated = true
-	} else if sess.User == nil && user != nil {
-		// Never overwrite an existing cached profile with an incomplete JWT fallback.
-		sess.User = user
-		userUpdated = true
+	if shouldEmit {
+		s.emitState(outState)
 	}
-	licUpdated := false
-	if lic != "" {
-		sess.LicenseToken = lic
-		licUpdated = lic != prevLic
-	}
-
-	if !tokensRefreshed && !userUpdated && !licUpdated {
-		return s.GetState(), userInfoErr
-	}
-
-	s.persistMu.Lock()
-	s.mu.Lock()
-	if s.sessionEpoch != epoch {
-		state := s.stateLocked()
-		s.mu.Unlock()
-		s.persistMu.Unlock()
-		return state, nil
-	}
-	s.session = sess
-	s.lastError = ""
-	state := s.stateLocked()
-	s.mu.Unlock()
-	if s.store != nil {
-		_ = s.store.SaveAuthSession(sess)
-	}
-	s.persistMu.Unlock()
-	if tokensRefreshed || licUpdated {
-		s.syncEntitlements(sess.LicenseToken)
-	}
-	s.emitState(state)
-	return state, userInfoErr
+	return outState, outErr
 }
 
 // Logout revokes the refresh token (best-effort) and clears local credentials.
@@ -686,11 +762,14 @@ func (s *AuthService) exchangeCode(ctx context.Context, code, verifier string) (
 	return s.postTokenForm(ctx, form)
 }
 
-func (s *AuthService) refreshTokens(ctx context.Context, refreshToken string) (tokenEndpointResponse, error) {
+func (s *AuthService) refreshTokens(ctx context.Context, refreshToken string, userActivity bool) (tokenEndpointResponse, error) {
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
 		"client_id":     {shiguangClientID},
 		"refresh_token": {refreshToken},
+	}
+	if userActivity {
+		form.Set("user_activity", "true")
 	}
 	return s.postTokenForm(ctx, form)
 }
