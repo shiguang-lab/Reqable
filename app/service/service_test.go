@@ -293,6 +293,83 @@ func TestStartDetectsPortConflictWhenWildcardAndLocalhostTaken(t *testing.T) {
 	}
 }
 
+func TestDefaultPrefersLANHostAndFiltersFakeIP(t *testing.T) {
+	if model.DefaultPrefs().LocalhostOnly {
+		t.Fatalf("expected DefaultPrefs().LocalhostOnly=false so LAN IP is used by default")
+	}
+	if !isBenchmarkFakeIP(net.ParseIP("198.18.0.1")) || !isBenchmarkFakeIP(net.ParseIP("198.19.255.254")) {
+		t.Fatalf("expected RFC 2544 Clash FakeIP range 198.18.0.0/15 to be detected")
+	}
+	if isBenchmarkFakeIP(net.ParseIP("192.168.5.2")) || isBenchmarkFakeIP(net.ParseIP("100.107.66.77")) {
+		t.Fatalf("unexpected FakeIP match for real LAN or Tailscale IP")
+	}
+
+	c, err := NewContainer(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewContainer: %v", err)
+	}
+	defer c.Shutdown()
+
+	for _, ip := range c.ProxyService.ListLocalIPs() {
+		if isBenchmarkFakeIP(net.ParseIP(ip)) {
+			t.Fatalf("ListLocalIPs leaked FakeIP %s", ip)
+		}
+	}
+
+	if lan := detectLANIPv4(); lan != "" {
+		st, err := c.ProxyService.SetDisplayHost("198.18.0.1")
+		if err != nil {
+			t.Fatalf("SetDisplayHost: %v", err)
+		}
+		if st.Host != lan {
+			t.Fatalf("expected FakeIP display host to fall back to %s, got %s", lan, st.Host)
+		}
+		st, err = c.ProxyService.SetDisplayHost("127.0.0.1")
+		if err != nil {
+			t.Fatalf("SetDisplayHost loopback: %v", err)
+		}
+		if st.Host != lan {
+			t.Fatalf("expected loopback display host to fall back to %s, got %s", lan, st.Host)
+		}
+	}
+
+	c.ProxyService.sysProxy = &fakeSysProxy{}
+	mutatePrefs(c.Prefs, func(p *model.AppPrefs) {
+		p.ProxyPort = 0
+		p.LocalhostOnly = false
+	})
+	st, err := c.ProxyService.Start()
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if h, _, _ := net.SplitHostPort(c.ProxySrv.Addr()); h != "0.0.0.0" {
+		t.Fatalf("expected default bind 0.0.0.0, got %s (status host=%s)", c.ProxySrv.Addr(), st.Host)
+	}
+
+	next := readPrefsSnapshot(c.Prefs)
+	next.LocalhostOnly = true
+	if _, err := c.SettingsService.UpdatePrefs(next); err != nil {
+		t.Fatalf("UpdatePrefs localhostOnly=true: %v", err)
+	}
+	if h, _, _ := net.SplitHostPort(c.ProxySrv.Addr()); h != "127.0.0.1" {
+		t.Fatalf("expected rebound listener 127.0.0.1, got %s", c.ProxySrv.Addr())
+	}
+	if got := c.ProxyService.GetStatus().Host; got != "127.0.0.1" {
+		t.Fatalf("expected status host 127.0.0.1 while LocalhostOnly=true, got %s", got)
+	}
+
+	next.LocalhostOnly = false
+	if _, err := c.SettingsService.UpdatePrefs(next); err != nil {
+		t.Fatalf("UpdatePrefs localhostOnly=false: %v", err)
+	}
+	if h, _, _ := net.SplitHostPort(c.ProxySrv.Addr()); h != "0.0.0.0" {
+		t.Fatalf("expected rebound listener 0.0.0.0, got %s", c.ProxySrv.Addr())
+	}
+	if lan := detectLANIPv4(); lan != "" && c.ProxyService.GetStatus().Host != lan {
+		t.Fatalf("expected status host restored to %s, got %s", lan, c.ProxyService.GetStatus().Host)
+	}
+}
+
 func TestContainerCapturePersistenceAcrossRestart(t *testing.T) {
 	dir := t.TempDir()
 	c, err := NewContainer(dir)

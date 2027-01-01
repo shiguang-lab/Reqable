@@ -253,6 +253,7 @@ func NewContainerWithOptions(dataDir string, opts ContainerOptions) (*Container,
 	deviceSvc.Start()
 	setSvc.SetOnChange(func() {
 		deviceSvc.ApplyPrefs()
+		proxySvc.ApplyBindPrefs()
 		proxySvc.applyReverseProxies()
 	})
 	if loadedFromWAL {

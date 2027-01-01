@@ -501,7 +501,6 @@ export const SettingsWindow: React.FC = () => {
             checked={Boolean(prefs.localhostOnly)}
             onCheckedChange={(v) => {
               void patchPrefs({ localhostOnly: v });
-              if (v) void api.setDisplayHost('127.0.0.1').catch(() => {});
             }}
           />
           <ToggleSettingRow

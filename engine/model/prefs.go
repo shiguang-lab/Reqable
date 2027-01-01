@@ -91,6 +91,6 @@ func DefaultPrefs() AppPrefs {
 		AccentColor:         "#EAB242",
 		SplitDirection:      "horizontal",
 		WorkbenchVisible:    true,
-		LocalhostOnly:       true,
+		LocalhostOnly:       false,
 	}
 }

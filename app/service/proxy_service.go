@@ -138,14 +138,32 @@ func (s *ProxyService) bindHostLocked() string {
 	return "0.0.0.0"
 }
 
+var benchmarkFakeIPNet = func() *net.IPNet {
+	_, n, _ := net.ParseCIDR("198.18.0.0/15")
+	return n
+}()
+
+// isBenchmarkFakeIP reports whether ip falls in RFC 2544 (198.18.0.0/15),
+// commonly assigned by Clash/Mihomo TUN FakeIP virtual adapters and unusable by external devices.
+func isBenchmarkFakeIP(ip net.IP) bool {
+	return ip != nil && benchmarkFakeIPNet.Contains(ip)
+}
+
+func isUnusableDisplayHost(host string) bool {
+	if host == "" || host == "127.0.0.1" || host == "0.0.0.0" {
+		return true
+	}
+	return isBenchmarkFakeIP(net.ParseIP(host))
+}
+
 func (s *ProxyService) displayHostLocked() string {
 	p := readPrefsSnapshot(s.prefs)
 	if p.LocalhostOnly {
 		return "127.0.0.1"
 	}
 	h := strings.TrimSpace(p.ProxyHost)
-	// Never surface loopback in the status capsule when a LAN IP exists.
-	if h == "" || h == "127.0.0.1" || h == "0.0.0.0" {
+	// Never surface loopback or TUN FakeIP in the status capsule when a LAN IP exists.
+	if isUnusableDisplayHost(h) {
 		if ip := detectLANIPv4(); ip != "" {
 			return ip
 		}
@@ -172,9 +190,10 @@ func (s *ProxyService) startListen(port int) error {
 	return s.proxySrv.Start(fmt.Sprintf("127.0.0.1:%d", port))
 }
 
-// ListLocalIPs returns non-loopback IPv4 addresses for the capsule IP switcher.
+// ListLocalIPs returns non-loopback, non-FakeIP IPv4 addresses for the capsule IP switcher,
+// ordered with physical/non-point-to-point LAN interfaces first and VPN tunnels (e.g. Tailscale) after.
 func (s *ProxyService) ListLocalIPs() []string {
-	var ips []string
+	var primary, vpn []string
 	seen := map[string]struct{}{}
 	if ifaces, err := net.Interfaces(); err == nil {
 		for _, iface := range ifaces {
@@ -185,24 +204,71 @@ func (s *ProxyService) ListLocalIPs() []string {
 			if err != nil {
 				continue
 			}
+			isPtP := iface.Flags&net.FlagPointToPoint != 0
 			for _, addr := range addrs {
 				ipNet, ok := addr.(*net.IPNet)
 				if !ok {
 					continue
 				}
 				ip4 := ipNet.IP.To4()
-				if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+				if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || isBenchmarkFakeIP(ip4) {
 					continue
 				}
 				str := ip4.String()
-				if _, exists := seen[str]; !exists {
-					seen[str] = struct{}{}
-					ips = append(ips, str)
+				if _, exists := seen[str]; exists {
+					continue
+				}
+				seen[str] = struct{}{}
+				if isPtP {
+					vpn = append(vpn, str)
+				} else {
+					primary = append(primary, str)
 				}
 			}
 		}
 	}
-	return ips
+	return append(primary, vpn...)
+}
+
+// ApplyBindPrefs rebinds the running proxy listener if LocalhostOnly changed
+// and always broadcasts updated proxy status so the capsule reflects the active host.
+func (s *ProxyService) ApplyBindPrefs() {
+	s.mu.Lock()
+	running := s.proxySrv.IsRunning()
+	desiredHost := s.bindHostLocked()
+	currentAddr := s.proxySrv.Addr()
+	port := readPrefsSnapshot(s.prefs).ProxyPort
+	if running {
+		if _, boundPort, err := net.SplitHostPort(currentAddr); err == nil {
+			if p, convErr := strconv.Atoi(boundPort); convErr == nil && p > 0 {
+				port = p
+			}
+		}
+	}
+	currentHost := ""
+	if running {
+		if h, _, err := net.SplitHostPort(currentAddr); err == nil {
+			currentHost = h
+		}
+	}
+	needsRebind := running && currentHost != "" && currentHost != desiredHost
+	s.mu.Unlock()
+
+	if needsRebind {
+		_ = s.proxySrv.Stop()
+		if err := s.startListen(port); err != nil {
+			// Restore previous listener so proxy is not left dead on bind failure.
+			_ = s.proxySrv.Start(fmt.Sprintf("%s:%d", currentHost, port))
+		}
+		s.mu.Lock()
+		if s.sysProxyActive && s.sysProxy != nil {
+			_ = s.sysProxy.Enable(s.sysProxyHostLocked(), port)
+		}
+		s.mu.Unlock()
+	}
+
+	st := s.GetStatus()
+	s.bus.Emit("proxy:state", st)
 }
 
 // SetDisplayHost selects which local interface IP to display in the status capsule.
@@ -244,7 +310,7 @@ func detectLANIPv4() string {
 				continue
 			}
 			ip := ipNet.IP.To4()
-			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+			if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || isBenchmarkFakeIP(ip) {
 				continue
 			}
 			if ip.IsPrivate() {
