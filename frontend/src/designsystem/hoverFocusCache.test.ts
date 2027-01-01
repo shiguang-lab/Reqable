@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { gateHoverSelector } from './hoverFocusCache';
+import { focusGatedEmotionCache, gateHoverSelector } from './hoverFocusCache';
 
 describe('gateHoverSelector', () => {
   it('leaves non-hover selectors untouched', () => {
@@ -23,5 +23,16 @@ describe('gateHoverSelector', () => {
 
   it('handles selectors rooted on html', () => {
     expect(gateHoverSelector('html .btn:hover')).toBe('html[data-window-focused="true"] .btn:hover');
+  });
+
+  it('inserts prefixed hover rules through @emotion/cache without stylis AST errors', () => {
+    const css = focusGatedEmotionCache.insert(
+      '.btn:hover',
+      { name: 'hover-focus-cache-prefix-test', styles: 'user-select:none;display:flex;color:red;' },
+      { insert: () => {} } as never,
+      false,
+    );
+    expect(css).toContain(':where(html[data-window-focused="true"]) .btn:hover');
+    expect(css).toContain('-webkit-user-select:none');
   });
 });
