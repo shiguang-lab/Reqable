@@ -855,7 +855,10 @@ ctx.pop('store', None)
 
 	cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, ResolvePythonExecutable(), "-I", "-c", program)
+	// Use -E (ignore PYTHON* env vars) instead of -I (which implies -s and blocks
+	// user site-packages such as `pip install --user cryptography`). Working-directory
+	// isolation is already provided by running inside a fresh empty sandboxDir.
+	cmd := exec.CommandContext(cctx, ResolvePythonExecutable(), "-E", "-c", program)
 	cmd.Stdin = bytes.NewReader(payload)
 	if sandboxDir, mkErr := os.MkdirTemp("", "askable-script-*"); mkErr == nil {
 		defer os.RemoveAll(sandboxDir)
@@ -1007,7 +1010,21 @@ func (b *boundedBuffer) String() string {
 }
 
 func minimalScriptEnv() []string {
-	allow := []string{"PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "WINDIR"}
+	allow := []string{
+		"PATH",
+		"HOME",
+		"USERPROFILE",
+		"APPDATA",
+		"LOCALAPPDATA",
+		"LANG",
+		"LC_ALL",
+		"LC_CTYPE",
+		"TMPDIR",
+		"TEMP",
+		"TMP",
+		"SYSTEMROOT",
+		"WINDIR",
+	}
 	out := make([]string, 0, len(allow))
 	for _, k := range allow {
 		if v, ok := os.LookupEnv(k); ok && v != "" {
